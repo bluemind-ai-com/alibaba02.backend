@@ -1,0 +1,4 @@
+api/node_modules/
+api/.data/
+api/.env*
+api/coverage/

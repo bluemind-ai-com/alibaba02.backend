@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: alibaba-content-api
+    runtime: node
+    repo: https://github.com/m1o223/alibaba02.backend
+    branch: main
+    rootDir: api
+    region: frankfurt
+    plan: 0.5c-512mb
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    numInstances: 1
+    autoDeployTrigger: commit
+    disk:
+      name: alibaba-content-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data/alibaba
+      - key: WEB_ORIGIN
+        value: https://alibaba01.vercel.app,https://alibaba01-m1o223s-projects.vercel.app,https://alibaba01-m1o223-m1o223s-projects.vercel.app
+      - key: ADMIN_SETUP_TOKEN
+        generateValue: true

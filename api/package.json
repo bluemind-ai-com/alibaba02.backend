@@ -1,0 +1,9 @@
+{
+  "name": "alibaba-content-api",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": { "start": "node server.js", "test": "node --test test/*.test.js" },
+  "dependencies": { "express": "^5.1.0", "express-rate-limit": "^8.0.0", "helmet": "^8.0.0", "multer": "^2.0.2", "sharp": "^0.35.6", "zod": "^4.0.0" }
+}
