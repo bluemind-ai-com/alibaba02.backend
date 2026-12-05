@@ -13,7 +13,7 @@ import { hash, passwordHash, passwordMatches, snapshot } from "./store.js";
 const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) });
 const fail = (res, status, message) => res.status(status).json({ error: message });
 const publicUser = row => ({ id: row.id, email: row.email, role: row.role });
-export function createApp(store, { production = false, origins = ["http://localhost:5173", "http://127.0.0.1:5173"], staticDirectory } = {}) {
+export function createApp(store, { production = false, origins = ["http://localhost:5173", "http://127.0.0.1:5173"], staticDirectory, adminOrigin, sendResetEmail } = {}) {
   const { db, directory } = store;
   const app = express();
   app.disable("x-powered-by");
@@ -42,7 +42,7 @@ export function createApp(store, { production = false, origins = ["http://localh
     if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
     const origin = req.get("origin");
     if (!origin || !origins.includes(origin)) return fail(res, 403, "مصدر الطلب غير مسموح");
-    if (req.session && !["/admin/login", "/admin/setup"].includes(req.path) && req.get("x-csrf-token") !== req.session.csrf) return fail(res, 403, "انتهت صلاحية التحقق. حدّث الصفحة وحاول مجدداً");
+    if (req.session && !["/admin/login", "/admin/setup", "/admin/forgot-password", "/admin/reset-password"].includes(req.path) && req.get("x-csrf-token") !== req.session.csrf) return fail(res, 403, "انتهت صلاحية التحقق. حدّث الصفحة وحاول مجدداً");
     next();
   });
   const loginLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false, message: { error: "محاولات كثيرة. حاول بعد 15 دقيقة" } });
@@ -74,6 +74,40 @@ export function createApp(store, { production = false, origins = ["http://localh
     audit(user, "login"); res.json(login(res, user));
   });
   app.post("/api/admin/logout", auth, (req, res) => { db.prepare("DELETE FROM sessions WHERE token=?").run(req.session.token); res.clearCookie(cookieName, { ...cookieOptions, maxAge: undefined }); res.json({ success: true }); });
+  const resetLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false, message: { error: "محاولات كثيرة. حاول بعد 15 دقيقة" } });
+  app.post("/api/admin/forgot-password", resetLimit, async (req, res) => {
+    const { email } = z.object({ email: credentials.shape.email }).parse(req.body);
+    if (!sendResetEmail || !adminOrigin) return fail(res, 503, "استعادة كلمة المرور غير متاحة حالياً. تواصل مع مدير النظام");
+    const user = db.prepare("SELECT id,email FROM users WHERE email=? AND active=1").get(email);
+    db.prepare("DELETE FROM password_resets WHERE expires<=?").run(Date.now());
+    if (user) {
+      const token = randomBytes(32).toString("hex");
+      db.prepare("INSERT INTO password_resets(token,user_id,expires) VALUES(?,?,?)").run(hash(token), user.id, Date.now() + 20 * 60 * 1000);
+      const url = new URL("/", adminOrigin);
+      url.hash = `reset=${token}`;
+      try { await sendResetEmail({ to: user.email, url: url.href }); audit(user, "password_reset_requested"); }
+      catch { db.prepare("DELETE FROM password_resets WHERE token=?").run(hash(token)); audit(user, "password_reset_delivery_failed"); }
+    }
+    res.json({ success: true, message: "إذا كان البريد مرتبطاً بحساب مصرّح له، ستصلك تعليمات الاستعادة. تحقق أيضاً من البريد غير المرغوب فيه." });
+  });
+  app.post("/api/admin/reset-password", loginLimit, async (req, res) => {
+    const input = z.object({ token: z.string().regex(/^[a-f0-9]{64}$/), password: credentials.shape.password }).parse(req.body);
+    const row = db.prepare("SELECT r.user_id FROM password_resets r JOIN users u ON u.id=r.user_id WHERE r.token=? AND r.expires>? AND u.active=1").get(hash(input.token), Date.now());
+    if (!row) return fail(res, 400, "الرابط غير صالح أو انتهت صلاحيته. اطلب رابطاً جديداً");
+    const password = await passwordHash(input.password);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const used = db.prepare("DELETE FROM password_resets WHERE token=? AND expires>? AND EXISTS(SELECT 1 FROM users WHERE id=? AND active=1)").run(hash(input.token), Date.now(), row.user_id);
+      if (!used.changes) { db.exec("ROLLBACK"); return fail(res, 400, "الرابط غير صالح أو انتهت صلاحيته. اطلب رابطاً جديداً"); }
+      db.prepare("UPDATE users SET password=? WHERE id=?").run(password, row.user_id);
+      db.prepare("DELETE FROM sessions WHERE user_id=?").run(row.user_id);
+      db.prepare("DELETE FROM password_resets WHERE user_id=?").run(row.user_id);
+      audit({ id: row.user_id }, "password_reset_completed");
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+    res.clearCookie(cookieName, { ...cookieOptions, maxAge: undefined });
+    res.json({ success: true });
+  });
   app.get("/api/admin/content", auth, (req, res) => res.json(snapshot(db)));
   app.get("/api/admin/preview", auth, (req, res) => { const state = snapshot(db); res.json({ ...state, content: publicContent(state.content) }); });
   app.put("/api/admin/content", auth, (req, res) => {

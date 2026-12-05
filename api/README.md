@@ -57,6 +57,28 @@ of recurring costs. No paid resource is created by merely committing the file.
 Disk-backed Render services run one instance and briefly stop during deployment.
 Scale beyond this setup by migrating to a managed database and object storage.
 
+## Password Recovery
+
+`POST /api/admin/forgot-password` accepts an authorized account's email without
+revealing whether an address exists. `POST /api/admin/reset-password` accepts a
+single-use token and a new password of 12-128 characters. Only the token hash is
+stored; tokens expire after 20 minutes. Resetting revokes all existing sessions
+and outstanding reset links. Disabled accounts cannot recover access this way.
+
+Email delivery is disabled until configured. The optional Resend adapter needs
+`RESEND_API_KEY`, a verified sender in `MAIL_FROM`, and `ADMIN_ORIGIN` set to the
+exact standalone admin origin (also included in `WEB_ORIGIN`). These values must
+be configured securely on the server, not in `VITE_*` variables or source code.
+No provider account, sender or delivery credentials have been provisioned.
+The API returns 503 when delivery is unconfigured; tests inject a capture-only
+mailer and do not send real messages. Delivery failures are audited without
+recording email contents or reset secrets.
+
+The current Render proposal is not approved for creation. The owner requested a
+free alternative. Migrating to Supabase requires a connected account and actual
+database/storage/auth integration; this API does not silently fall back to
+browser storage or disposable server storage in production.
+
 ## Tests
 
 `npm test` exercises setup, authentication, cookies, CSRF, server-side roles,

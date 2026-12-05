@@ -9,10 +9,10 @@ import { createApp } from "../app.js";
 import { initialContent, contentSchema, publicContent } from "../content.js";
 
 const origin = "http://localhost:5173";
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const directory = mkdtempSync(path.join(tmpdir(), "alibaba-admin-test-"));
   const store = openStore(path.join(directory, ".data"));
-  const server = createApp(store).listen(0,"127.0.0.1");
+  const server = createApp(store, options).listen(0,"127.0.0.1");
   await new Promise(resolve=>server.once("listening",resolve));
   const base=`http://127.0.0.1:${server.address().port}`;
   let cookie="",csrf="";
@@ -86,4 +86,51 @@ test("bundles, hidden dishes, offer timing and invalid content are enforced by t
   content.offers[0].priceOre=20000;assert.equal(contentSchema.safeParse(content).success,false);
   content.offers=[];content.bundles[0].items[0].dishId="missing";assert.equal(contentSchema.safeParse(content).success,false);
   content.bundles=[];content.dishes[0].name="a".repeat(81);assert.equal(contentSchema.safeParse(content).success,false);
+});
+
+test("password reset is email-bound, single-use, hashed at rest and revokes sessions", async t => {
+  const delivered = [];
+  const f = await fixture(t, { adminOrigin: origin, sendResetEmail: async message => delivered.push(message) });
+  await f.setup();
+  const unknown = await f.request("/api/admin/forgot-password", { method: "POST", authenticated: false, body: { email: "unknown@example.com" } });
+  const known = await f.request("/api/admin/forgot-password", { method: "POST", authenticated: false, body: { email: "owner@example.com" } });
+  assert.deepEqual(unknown.data, known.data);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].to, "owner@example.com");
+  const url = new URL(delivered[0].url);
+  assert.equal(url.origin, origin);
+  assert.equal(url.search, "");
+  const token = new URLSearchParams(url.hash.slice(1)).get("reset");
+  assert.notEqual(f.store.db.prepare("SELECT token FROM password_resets").get().token, token);
+  const reset = () => f.request("/api/admin/reset-password", { method: "POST", authenticated: false, body: { token, password: "New-password-for-owner-2026" } });
+  const responses = await Promise.all([reset(), reset()]);
+  assert.deepEqual(responses.map(r => r.response.status).sort(), [200, 400]);
+  assert.equal((await f.request("/api/admin/content")).response.status, 401);
+  assert.equal((await f.request("/api/admin/login", { method: "POST", authenticated: false, body: { email: "owner@example.com", password: "A-strong-test-password-2026" } })).response.status, 401);
+  assert.equal((await f.request("/api/admin/login", { method: "POST", authenticated: false, body: { email: "owner@example.com", password: "New-password-for-owner-2026" } })).response.status, 200);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM password_resets").get().n, 0);
+});
+
+test("expired and disabled-account reset links cannot change passwords", async t => {
+  const delivered = [];
+  const f = await fixture(t, { adminOrigin: origin, sendResetEmail: async message => delivered.push(message) });
+  await f.setup();
+  await f.request("/api/admin/forgot-password", { method: "POST", body: { email: "owner@example.com" } });
+  const token = new URLSearchParams(new URL(delivered[0].url).hash.slice(1)).get("reset");
+  f.store.db.prepare("UPDATE password_resets SET expires=?").run(Date.now() - 1);
+  const reset = () => f.request("/api/admin/reset-password", { method: "POST", body: { token, password: "New-password-for-owner-2026" } });
+  assert.equal((await reset()).response.status, 400);
+  f.store.db.prepare("UPDATE password_resets SET expires=?").run(Date.now() + 60000);
+  f.store.db.prepare("UPDATE users SET active=0").run();
+  assert.equal((await reset()).response.status, 400);
+});
+
+test("unconfigured email does not claim delivery, and failed delivery discards the token", async t => {
+  const f = await fixture(t); await f.setup();
+  assert.equal((await f.request("/api/admin/forgot-password", { method: "POST", body: { email: "owner@example.com" } })).response.status, 503);
+  const failed = await fixture(t, { adminOrigin: origin, sendResetEmail: async () => { throw Error("provider failed"); } });
+  await failed.setup();
+  await failed.request("/api/admin/forgot-password", { method: "POST", body: { email: "owner@example.com" } });
+  assert.equal(failed.store.db.prepare("SELECT COUNT(*) AS n FROM password_resets").get().n, 0);
+  assert.equal(failed.store.db.prepare("SELECT action FROM audit ORDER BY id DESC LIMIT 1").get().action, "password_reset_delivery_failed");
 });

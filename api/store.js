@@ -25,6 +25,7 @@ export function openStore(directory) {
     CREATE TABLE IF NOT EXISTS content (id INTEGER PRIMARY KEY CHECK(id=1), draft TEXT NOT NULL, published TEXT NOT NULL, revision INTEGER NOT NULL, published_revision INTEGER NOT NULL, published_at TEXT);
     CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, user_id INTEGER, action TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS media (id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS password_resets (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
   `);
   db.prepare("INSERT OR IGNORE INTO content(id,draft,published,revision,published_revision) VALUES(1,?,?,1,1)").run(JSON.stringify(initialContent), JSON.stringify(initialContent));
   const tokenPath = path.join(directory, "setup-token");
