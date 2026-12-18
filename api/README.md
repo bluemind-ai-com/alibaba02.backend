@@ -84,3 +84,95 @@ browser storage or disposable server storage in production.
 `npm test` exercises setup, authentication, cookies, CSRF, server-side roles,
 revocation, draft isolation, concurrent edits, publishing, persistence, uploads,
 offer windows and content validation. Tests use isolated temporary databases.
+
+## Restaurant Operations Foundation (Local Only)
+
+The existing Express API now also owns `/api/v1` and operational tables in the
+same SQLite database file. This is a foundation for Alibaba Restaurant, Orders,
+and Delivery, not a connected live workflow. No production data is migrated or
+seeded, and the three frontends do not call these endpoints yet.
+
+Tables prefixed `operational_`, plus `customer_profiles`, `employee_profiles`,
+and `product_categories`, cover accounts, staff roles, customers, catalog,
+orders and item price snapshots, status history, payment status, deliveries,
+and metadata-only audit events. Payment records have no card-data columns.
+Foreign keys, checks, indexes, SQLite WAL, and a persistent `DATA_DIR` are used.
+The current website's published menu remains separate until an explicit catalog
+sync and ownership policy is designed; do not assume the two are synchronized.
+
+`POST /api/v1/auth/login` issues an eight-hour bearer token. Only its SHA-256
+hash is stored. `POST /api/v1/auth/logout` revokes it; `GET /api/v1/auth/me`
+checks active accounts. Accounts are provisioned only through the trusted
+server-side `provisionOperationalAccount` function. There is no public signup,
+default account, or live frontend login integration. Clients must never store
+real tokens in localStorage. Use an approved secure session strategy before
+connecting browser frontends. Login and all operational routes are rate-limited;
+the in-memory limiter is suitable for the current single-instance setup only.
+
+## Restaurant Order Workflow (Local Only)
+
+The order workflow now adds transactional creation, server-priced products and
+options, numeric unique order numbers, UTC timestamps, status history, persisted
+preparation deadlines, delivery assignments, and finalized-sales summaries.
+The three frontends are **not connected**. Operational catalog entries must be
+provisioned through trusted server-side tooling; they are not automatically
+synchronized with the published website menu. No production catalog or customer
+data was imported.
+
+All routes below are under `/api/v1` and require bearer authentication except
+`POST /auth/login`. `POST /orders` also requires a unique `Idempotency-Key`
+header (16-100 letters, digits, `_` or `-`), scoped to the account. Retrying
+the same validated request returns the original order; reusing the key for a
+different request returns 409. Clients send product IDs, quantities and option
+IDs, never prices or totals. The server snapshots prices in integer SEK ore.
+
+| Route | Role | Purpose |
+| --- | --- | --- |
+| `GET /catalog` | customer, staff, manager | Available operational products and options |
+| `POST /orders` | customer, staff, manager | Create a dine-in, pickup or delivery order |
+| `GET /orders` | staff, manager | Recent orders, newest first (up to 100) |
+| `GET /my/orders` | customer | Own recent orders |
+| `GET /orders/:id` | staff, manager, owning customer | Items, options, status events and delivery details |
+| `POST /orders/:id/accept` | staff, manager | Start preparation with `preparationMinutes` (1-240) |
+| `POST /orders/:id/ready` | staff, manager | Mark preparation complete |
+| `POST /orders/:id/complete` | staff, manager | Complete a ready dine-in or pickup order |
+| `POST /orders/:id/cancel` | staff, manager; owning customer while new | Cancel an unpaid order |
+| `POST /orders/:id/assign-driver` | staff, manager | Assign a ready delivery using `driverAccountId` |
+| `GET /my/deliveries` | driver | Only deliveries assigned to this driver |
+| `POST /deliveries/:id/pickup` | assigned driver | Mark collected; order becomes dispatched |
+| `POST /deliveries/:id/en-route` | assigned driver | Mark in transit |
+| `POST /deliveries/:id/deliver` | assigned driver | Mark delivered |
+| `GET /analytics/sales` | manager | Paid, completed/delivered sales and item quantities |
+
+The order state sequence is `new -> preparing -> ready -> completed` for
+dine-in/pickup and `new -> preparing -> ready -> dispatched -> delivered` for
+delivery. Cancellation is limited to unpaid `new`, `preparing`, or `ready`
+orders; customers can cancel only their own `new` order. Delivery sub-states
+are `ready -> picked -> en_route -> delivered`. Invalid transitions return 409.
+No order moves automatically when the preparation deadline passes; clients
+calculate the visible countdown from the persisted `preparation_ends_at`.
+
+Creation records a `pending` payment. **No payment confirmation endpoint is
+exposed**; only isolated test fixtures set `paid` directly to verify analytics.
+Neither the browser nor delivery staff can mark payments paid. Real payment
+authorization, settlement, refunds, delivery dispatch integration and catalog
+sync need separate approved implementation before live use. Browser CORS uses
+exact origins; the local defaults include ports 5173, 5174, and 5175.
+Production origins must be set explicitly in `WEB_ORIGIN` before connecting
+additional frontends.
+
+For isolated local testing, choose a fresh `DATA_DIR` that is not the existing
+`.data` directory, then run `npm start`. `/api/health` checks the database
+connection. `npm test` creates and removes only its own temporary databases.
+
+Backup plan: preserve `DATA_DIR` including uploads. Schedule a SQLite online
+backup (or `VACUUM INTO` to a separate destination), encrypt it, transfer it to
+restricted off-site storage, define retention, and regularly test restoration
+to a fresh environment. Never copy a live WAL database file alone. A backup
+job and off-site storage are **not configured** by this foundation. Before
+production use, add managed backups, restore drills, monitoring and alerting,
+and review privacy/retention rules for customer and delivery data.
+
+Payment-provider integration is intentionally absent. The payment table stores
+provider identity, opaque reference, amount, and status only. A future adapter
+can support Stripe and then Swedbank Pay without adding card data to this API.

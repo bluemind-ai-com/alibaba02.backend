@@ -8,7 +8,7 @@ const base = path.dirname(fileURLToPath(import.meta.url));
 const store = openStore(path.resolve(process.env.DATA_DIR || path.join(base, ".data")));
 const production = process.env.NODE_ENV === "production";
 if (production && !process.env.DATA_DIR) throw new Error("Set DATA_DIR to the persistent disk mount before production deployment.");
-const origins = (process.env.WEB_ORIGIN || "http://localhost:5173,http://127.0.0.1:5173").split(",").map(x => x.trim());
+const origins = (process.env.WEB_ORIGIN || [5173, 5174, 5175].flatMap(port => [`http://localhost:${port}`, `http://127.0.0.1:${port}`]).join(",")).split(",").map(x => x.trim());
 if (production && origins.some(x => !x.startsWith("https://"))) throw new Error("Set WEB_ORIGIN to the HTTPS website origin before production deployment.");
 const adminOrigin = process.env.ADMIN_ORIGIN;
 if (adminOrigin && (!origins.includes(adminOrigin) || new URL(adminOrigin).origin !== adminOrigin)) throw new Error("ADMIN_ORIGIN must be an exact allowed origin.");

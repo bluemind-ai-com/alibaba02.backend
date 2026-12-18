@@ -1,0 +1,269 @@
+import express from "express";
+import helmet from "helmet";
+import { rateLimit } from "express-rate-limit";
+import { Pool, types } from "pg";
+import bcrypt from "bcryptjs";
+import { z, ZodError } from "zod";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+types.setTypeParser(20, value => Number(value));
+const sha = value => createHash("sha256").update(value).digest("hex");
+const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) }).strict();
+const item = z.object({ productId: z.string().regex(/^[\w-]{1,80}$/), quantity: z.number().int().min(1).max(99), optionIds: z.array(z.string().regex(/^[\w-]{1,80}$/)).max(20).default([]) }).strict();
+const orderInput = z.object({ fulfilment: z.enum(["dine_in", "pickup", "delivery"]), customerName: z.string().trim().min(1).max(100).optional(), items: z.array(item).min(1).max(50), delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40), instructions: z.string().trim().max(500).default("") }).strict().optional() }).strict().superRefine((x, ctx) => {
+  if ((x.fulfilment === "delivery") !== Boolean(x.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
+});
+const uuid = z.uuid();
+const one = async (db, sql, params = []) => (await db.query(sql, params)).rows[0];
+const deny = (status, message) => Object.assign(new Error(message), { status });
+const required = (row, message = "Order not found") => row ?? (() => { throw deny(404, message); })();
+async function transaction(pool, fn) {
+  const db = await pool.connect();
+  try { await db.query("BEGIN"); const result = await fn(db); await db.query("COMMIT"); return result; }
+  catch (error) { await db.query("ROLLBACK"); throw error; }
+  finally { db.release(); }
+}
+export async function migrate(pool) {
+  await transaction(pool, async db => {
+    await db.query("SELECT pg_advisory_xact_lock(208946117)");
+    await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+    if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=1")) return;
+    await db.query(await readFile(new URL("./postgres/001_operations.sql", import.meta.url), "utf8"));
+    await db.query("INSERT INTO schema_migrations(version) VALUES(1)");
+  });
+}
+async function details(db, orderId) {
+  const order = required(await one(db, `SELECT o.*,c.display_name AS customer_name,
+    (SELECT status FROM operational_payments WHERE order_id=o.id ORDER BY created_at DESC LIMIT 1) AS payment_status
+    FROM operational_orders o LEFT JOIN customer_profiles c ON c.id=o.customer_id WHERE o.id=$1`, [orderId]));
+  const items = (await db.query("SELECT id,product_id,product_name,quantity,unit_price_ore FROM operational_order_items WHERE order_id=$1 ORDER BY id", [orderId])).rows;
+  for (const row of items) row.options = (await db.query("SELECT option_id,option_name,unit_price_ore FROM operational_order_item_options WHERE item_id=$1 ORDER BY id", [row.id])).rows;
+  const delivery = await one(db, "SELECT id,status,address,contact_phone,instructions,driver_account_id,ready_at,delivered_at FROM operational_deliveries WHERE order_id=$1", [orderId]) ?? null;
+  const events = (await db.query("SELECT status,created_at FROM operational_order_status_events WHERE order_id=$1 ORDER BY id", [orderId])).rows;
+  return { ...order, items, delivery, events };
+}
+async function event(db, id, status, actor) {
+  await db.query("INSERT INTO operational_order_status_events(order_id,status,actor_account_id) VALUES($1,$2,$3)", [id, status, actor]);
+  await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
+}
+
+export function createPostgresApp(pool, { origins = [], production = false } = {}) {
+  const app = express();
+  app.disable("x-powered-by");
+  if (production) app.set("trust proxy", 1);
+  app.use(helmet());
+  app.use(express.json({ limit: "64kb" }));
+  app.use("/api/v1", (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    const origin = req.get("origin");
+    if (origin && !origins.includes(origin)) return res.status(403).json({ error: "Origin not allowed" });
+    if (origin) { res.set("Access-Control-Allow-Origin", origin); res.set("Vary", "Origin"); res.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key"); res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS"); }
+    if (req.method === "OPTIONS") return res.sendStatus(origin ? 204 : 403);
+    next();
+  });
+  app.use("/api/v1", rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: "draft-8", legacyHeaders: false }));
+  const route = (method, path, roles, fn) => app[method](`/api/v1${path}`, async (req, res, next) => {
+    try {
+      if (roles) {
+        const token = req.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+        if (!token) throw deny(401, "Authentication required");
+        req.operator = await one(pool, `SELECT a.id,a.email,a.role FROM operational_sessions s JOIN operational_accounts a ON a.id=s.account_id
+          WHERE s.token_hash=$1 AND s.expires_at>now() AND a.active=true`, [sha(token)]);
+        if (!req.operator) throw deny(401, "Authentication required");
+        if (!roles.includes(req.operator.role)) throw deny(403, "Forbidden");
+        req.tokenHash = sha(token);
+      }
+      await fn(req, res);
+    } catch (error) { next(error); }
+  });
+  app.get("/api/health", async (req, res) => {
+    try { await pool.query("SELECT 1"); res.json({ status: "healthy", database: "connected" }); }
+    catch { res.status(503).json({ status: "unhealthy", database: "unavailable" }); }
+  });
+  app.use("/api/v1/auth/login", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/auth/login", null, async (req, res) => {
+    const input = credentials.parse(req.body);
+    const account = await one(pool, "SELECT id,email,password_hash,role FROM operational_accounts WHERE email=$1 AND active=true", [input.email]);
+    const valid = await bcrypt.compare(input.password, account?.password_hash ?? "$2b$12$4Gwnp9E5VfI3wZpETdZN7ePz1r0dVX/cfyTbTmzN8KkLKup3ou1Ey");
+    if (!account || !valid) {
+      await pool.query("INSERT INTO operational_audit(action) VALUES('login_failed')");
+      throw deny(401, "Invalid credentials");
+    }
+    const token = randomBytes(32).toString("hex");
+    await transaction(pool, async db => {
+      await db.query("DELETE FROM operational_sessions WHERE expires_at<=now()");
+      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'login')", [account.id]);
+    });
+    res.json({ token, expiresInSeconds: 28800, user: { id: account.id, email: account.email, role: account.role } });
+  });
+  route("get", "/auth/me", ["customer", "staff", "driver", "manager"], async (req, res) => res.json({ user: req.operator }));
+  route("post", "/auth/logout", ["customer", "staff", "driver", "manager"], async (req, res) => {
+    await pool.query("DELETE FROM operational_sessions WHERE token_hash=$1", [req.tokenHash]);
+    res.json({ success: true });
+  });
+  route("get", "/catalog", ["customer", "staff", "manager"], async (req, res) => {
+    const products = (await pool.query(`SELECT p.id,p.category_id,p.name,p.price_ore,p.currency,p.available,
+      COALESCE(json_agg(json_build_object('id',x.id,'name',x.name,'price_ore',x.price_ore) ORDER BY x.name) FILTER (WHERE x.id IS NOT NULL),'[]'::json) AS options
+      FROM operational_products p LEFT JOIN operational_product_options x ON x.product_id=p.id AND (x.available OR $1=false)
+      WHERE p.available OR $1=false GROUP BY p.id ORDER BY p.category_id,p.name`, [req.operator.role === "customer"])).rows;
+    res.json({ products });
+  });
+  route("post", "/orders", ["customer", "staff", "manager"], async (req, res) => {
+    const key = req.get("idempotency-key");
+    if (!key || !/^[\w-]{16,100}$/.test(key)) throw deny(400, "A valid Idempotency-Key is required");
+    const input = orderInput.parse(req.body);
+    const fingerprint = sha(JSON.stringify(input));
+    const result = await transaction(pool, async db => {
+      await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`${req.operator.id}:${key}`]);
+      const previous = await one(db, "SELECT fingerprint,order_id FROM operational_order_requests WHERE account_id=$1 AND request_key=$2", [req.operator.id, key]);
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) throw deny(409, "Idempotency key already used for a different order");
+        return { order: await details(db, previous.order_id), existing: true };
+      }
+      let customerId = null;
+      if (req.operator.role === "customer") {
+        customerId = (await one(db, "SELECT id FROM customer_profiles WHERE account_id=$1", [req.operator.id]))?.id;
+        if (!customerId) throw deny(409, "Customer profile is required");
+      } else if (input.customerName) {
+        customerId = (await one(db, "INSERT INTO customer_profiles(display_name) VALUES($1) RETURNING id", [input.customerName])).id;
+      }
+      const priced = [];
+      for (const line of input.items) {
+        const product = await one(db, "SELECT id,name,price_ore FROM operational_products WHERE id=$1 AND available=true", [line.productId]);
+        if (!product) throw deny(400, "Product is unavailable");
+        if (new Set(line.optionIds).size !== line.optionIds.length) throw deny(400, "Duplicate option");
+        const options = [];
+        for (const optionId of line.optionIds) {
+          const option = await one(db, "SELECT id,name,price_ore FROM operational_product_options WHERE id=$1 AND product_id=$2 AND available=true", [optionId, product.id]);
+          if (!option) throw deny(400, "Option is unavailable for this product");
+          options.push(option);
+        }
+        priced.push({ product, options, quantity: line.quantity });
+      }
+      const total = priced.reduce((sum, line) => sum + (line.product.price_ore + line.options.reduce((x, option) => x + option.price_ore, 0)) * line.quantity, 0);
+      if (!Number.isSafeInteger(total) || total > 100_000_000) throw deny(400, "Order total exceeds limit");
+      const id = randomUUID();
+      await db.query("INSERT INTO operational_orders(id,customer_id,status,fulfilment,total_ore) VALUES($1,$2,'new',$3,$4)", [id, customerId, input.fulfilment, total]);
+      for (const line of priced) {
+        const row = await one(db, "INSERT INTO operational_order_items(order_id,product_id,product_name,quantity,unit_price_ore) VALUES($1,$2,$3,$4,$5) RETURNING id", [id, line.product.id, line.product.name, line.quantity, line.product.price_ore]);
+        for (const option of line.options) await db.query("INSERT INTO operational_order_item_options(item_id,option_id,option_name,unit_price_ore) VALUES($1,$2,$3,$4)", [row.id, option.id, option.name, option.price_ore]);
+      }
+      if (input.delivery) await db.query("INSERT INTO operational_deliveries(id,order_id,status,address,contact_phone,instructions) VALUES($1,$2,'ready',$3,$4,$5)", [randomUUID(), id, input.delivery.address, input.delivery.contactPhone, input.delivery.instructions]);
+      await db.query("INSERT INTO operational_payments(id,order_id,status,amount_ore) VALUES($1,$2,'pending',$3)", [randomUUID(), id, total]);
+      await db.query("INSERT INTO operational_order_requests(account_id,request_key,fingerprint,order_id) VALUES($1,$2,$3,$4)", [req.operator.id, key, fingerprint, id]);
+      await event(db, id, "new", req.operator.id);
+      return { order: await details(db, id), existing: false };
+    });
+    res.status(result.existing ? 200 : 201).json(result.order);
+  });
+  route("get", "/orders", ["staff", "manager"], async (req, res) => res.json({ orders: (await pool.query("SELECT id,order_number,status,fulfilment,total_ore,currency,created_at,preparation_minutes,preparation_ends_at FROM operational_orders ORDER BY created_at DESC,order_number DESC LIMIT 100")).rows }));
+  route("get", "/my/orders", ["customer"], async (req, res) => res.json({ orders: (await pool.query("SELECT o.id,o.order_number,o.status,o.fulfilment,o.total_ore,o.currency,o.created_at FROM operational_orders o JOIN customer_profiles c ON c.id=o.customer_id WHERE c.account_id=$1 ORDER BY o.created_at DESC,o.order_number DESC LIMIT 100", [req.operator.id])).rows }));
+  route("get", "/orders/:id", ["customer", "staff", "manager"], async (req, res) => {
+    const id = uuid.parse(req.params.id);
+    const order = await details(pool, id);
+    if (req.operator.role === "customer" && !(await one(pool, "SELECT 1 FROM customer_profiles WHERE id=$1 AND account_id=$2", [order.customer_id, req.operator.id]))) throw deny(403, "Forbidden");
+    res.json(order);
+  });
+  async function change(req, expected, target, extra = {}) {
+    return transaction(pool, async db => {
+      const id = uuid.parse(req.params.id);
+      const order = required(await one(db, "SELECT * FROM operational_orders WHERE id=$1 FOR UPDATE", [id]));
+      if (req.operator.role === "customer") {
+        if (target !== "cancelled" || !(await one(db, "SELECT 1 FROM customer_profiles WHERE id=$1 AND account_id=$2", [order.customer_id, req.operator.id]))) throw deny(403, "Forbidden");
+      }
+      if (order.status !== expected) throw deny(409, "Invalid order transition");
+      if (target === "completed" && order.fulfilment === "delivery") throw deny(409, "Delivery must be completed by its driver");
+      if (target === "cancelled" && await one(db, "SELECT 1 FROM operational_payments WHERE order_id=$1 AND status IN ('authorized','paid')", [id])) throw deny(409, "Paid orders require a refund workflow");
+      await db.query(`UPDATE operational_orders SET status=$2,updated_at=now(),accepted_at=COALESCE($3,accepted_at),
+        preparation_minutes=COALESCE($4,preparation_minutes),preparation_ends_at=COALESCE($5,preparation_ends_at),
+        prepared_at=COALESCE($6,prepared_at) WHERE id=$1`, [id, target, extra.acceptedAt ?? null, extra.minutes ?? null, extra.endsAt ?? null, extra.preparedAt ?? null]);
+      if (target === "ready" && order.fulfilment === "delivery") await db.query("UPDATE operational_deliveries SET ready_at=now() WHERE order_id=$1", [id]);
+      await event(db, id, target, req.operator.id);
+      return details(db, id);
+    });
+  }
+  route("post", "/orders/:id/accept", ["staff", "manager"], async (req, res) => {
+    const { preparationMinutes } = z.object({ preparationMinutes: z.number().int().min(1).max(240) }).strict().parse(req.body);
+    const at = new Date();
+    res.json(await change(req, "new", "preparing", { acceptedAt: at, minutes: preparationMinutes, endsAt: new Date(at.getTime() + preparationMinutes * 60_000) }));
+  });
+  route("post", "/orders/:id/ready", ["staff", "manager"], async (req, res) => res.json(await change(req, "preparing", "ready", { preparedAt: new Date() })));
+  route("post", "/orders/:id/complete", ["staff", "manager"], async (req, res) => res.json(await change(req, "ready", "completed")));
+  route("post", "/orders/:id/cancel", ["customer", "staff", "manager"], async (req, res) => {
+    const order = required(await one(pool, "SELECT status,customer_id FROM operational_orders WHERE id=$1", [uuid.parse(req.params.id)]));
+    if (req.operator.role === "customer" && !(await one(pool, "SELECT 1 FROM customer_profiles WHERE id=$1 AND account_id=$2", [order.customer_id, req.operator.id]))) throw deny(403, "Forbidden");
+    if (req.operator.role === "customer" && order.status !== "new") throw deny(409, "Customer cancellation is only available before acceptance");
+    if (!["new", "preparing", "ready"].includes(order.status)) throw deny(409, "Invalid order transition");
+    res.json(await change(req, order.status, "cancelled"));
+  });
+  route("post", "/orders/:id/assign-driver", ["staff", "manager"], async (req, res) => {
+    const { driverAccountId } = z.object({ driverAccountId: z.number().int().positive() }).strict().parse(req.body);
+    const delivery = await transaction(pool, async db => {
+      const order = required(await one(db, "SELECT status,fulfilment FROM operational_orders WHERE id=$1 FOR UPDATE", [uuid.parse(req.params.id)]));
+      if (order.status !== "ready" || order.fulfilment !== "delivery") throw deny(409, "Only a ready delivery can be assigned");
+      if (!(await one(db, "SELECT 1 FROM operational_accounts WHERE id=$1 AND role='driver' AND active=true", [driverAccountId]))) throw deny(400, "Driver is unavailable");
+      const row = required(await one(db, "SELECT id,driver_account_id FROM operational_deliveries WHERE order_id=$1 FOR UPDATE", [req.params.id]), "Delivery not found");
+      if (row.driver_account_id && row.driver_account_id !== driverAccountId) throw deny(409, "Delivery is already assigned");
+      await db.query("UPDATE operational_deliveries SET driver_account_id=$2 WHERE id=$1", [row.id, driverAccountId]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'assign_driver','delivery',$2)", [req.operator.id, row.id]);
+      return row;
+    });
+    res.json({ deliveryId: delivery.id, driverAccountId });
+  });
+  route("get", "/my/deliveries", ["driver"], async (req, res) => res.json({ deliveries: (await pool.query(`SELECT d.id,d.order_id,d.status,d.address,d.contact_phone,d.instructions,d.ready_at,d.delivered_at
+    FROM operational_deliveries d JOIN operational_orders o ON o.id=d.order_id WHERE d.driver_account_id=$1 AND o.status IN ('ready','dispatched','delivered') ORDER BY d.ready_at DESC LIMIT 100`, [req.operator.id])).rows }));
+  async function deliveryStep(req, expected, target, orderTarget) {
+    return transaction(pool, async db => {
+      const delivery = required(await one(db, `SELECT d.*,o.status AS order_status FROM operational_deliveries d
+        JOIN operational_orders o ON o.id=d.order_id WHERE d.id=$1 AND d.driver_account_id=$2 FOR UPDATE OF d,o`, [uuid.parse(req.params.id), req.operator.id]), "Delivery not found");
+      if (delivery.status !== expected || delivery.order_status !== (expected === "ready" ? "ready" : "dispatched")) throw deny(409, "Invalid delivery transition");
+      await db.query("UPDATE operational_deliveries SET status=$2,delivered_at=CASE WHEN $2='delivered' THEN now() ELSE delivered_at END WHERE id=$1", [delivery.id, target]);
+      if (orderTarget) {
+        await db.query("UPDATE operational_orders SET status=$2,updated_at=now(),delivered_at=CASE WHEN $2='delivered' THEN now() ELSE delivered_at END WHERE id=$1", [delivery.order_id, orderTarget]);
+        await event(db, delivery.order_id, orderTarget, req.operator.id);
+      }
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,$2,'delivery',$3)", [req.operator.id, `delivery_${target}`, delivery.id]);
+      return one(db, "SELECT id,order_id,status,ready_at,delivered_at FROM operational_deliveries WHERE id=$1", [delivery.id]);
+    });
+  }
+  route("post", "/deliveries/:id/pickup", ["driver"], async (req, res) => res.json(await deliveryStep(req, "ready", "picked", "dispatched")));
+  route("post", "/deliveries/:id/en-route", ["driver"], async (req, res) => res.json(await deliveryStep(req, "picked", "en_route")));
+  route("post", "/deliveries/:id/deliver", ["driver"], async (req, res) => res.json(await deliveryStep(req, "en_route", "delivered", "delivered")));
+  route("get", "/analytics/sales", ["manager"], async (req, res) => {
+    const summary = await one(pool, `SELECT count(*)::integer AS orders,COALESCE(sum(o.total_ore),0)::bigint AS sales_ore FROM operational_orders o
+      WHERE o.status IN ('completed','delivered') AND EXISTS(SELECT 1 FROM operational_payments p WHERE p.order_id=o.id AND p.status='paid')`);
+    const products = (await pool.query(`SELECT i.product_id,i.product_name,sum(i.quantity)::integer AS quantity,
+      sum((i.unit_price_ore+COALESCE((SELECT sum(x.unit_price_ore) FROM operational_order_item_options x WHERE x.item_id=i.id),0))*i.quantity)::bigint AS sales_ore
+      FROM operational_order_items i JOIN operational_orders o ON o.id=i.order_id WHERE o.status IN ('completed','delivered')
+      AND EXISTS(SELECT 1 FROM operational_payments p WHERE p.order_id=o.id AND p.status='paid')
+      GROUP BY i.product_id,i.product_name ORDER BY quantity DESC`)).rows;
+    res.json({ ...summary, products, currency: "SEK", scope: "paid_finalized_orders" });
+  });
+  app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    if (error instanceof SyntaxError && "body" in error) return res.status(400).json({ error: "Invalid JSON" });
+    if (error instanceof ZodError) return res.status(400).json({ error: "Invalid request", fields: error.issues.map(x => x.path.join(".")) });
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    if (error.code === "23505") return res.status(409).json({ error: "Conflict" });
+    console.error("Request failed", { code: error.code ?? "internal", path: req.path });
+    res.status(500).json({ error: "Internal error" });
+  });
+  return app;
+}
+
+export async function startPostgresServer() {
+  if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
+  const production = process.env.NODE_ENV === "production";
+  const origins = (process.env.WEB_ORIGIN ?? "").split(",").map(x => x.trim()).filter(Boolean);
+  if (production && (!origins.length || origins.some(x => !/^https:\/\/[^/]+$/.test(x)))) throw new Error("WEB_ORIGIN must contain exact HTTPS origins");
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
+  await migrate(pool);
+  const app = createPostgresApp(pool, { origins, production });
+  const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
+  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
+  return { app, pool, server };
+}
+
+if (process.argv[1] && import.meta.url === new URL(`file:///${process.argv[1].replaceAll("\\", "/")}`).href) startPostgresServer().catch(error => { console.error("Startup failed", { code: error.code ?? "config" }); process.exit(1); });

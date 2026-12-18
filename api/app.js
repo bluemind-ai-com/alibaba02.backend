@@ -9,11 +9,12 @@ import { existsSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { contentSchema, imageReferences, publicContent } from "./content.js";
 import { hash, passwordHash, passwordMatches, snapshot } from "./store.js";
+import { createOperationsRouter } from "./operations.js";
 
 const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) });
 const fail = (res, status, message) => res.status(status).json({ error: message });
 const publicUser = row => ({ id: row.id, email: row.email, role: row.role });
-export function createApp(store, { production = false, origins = ["http://localhost:5173", "http://127.0.0.1:5173"], staticDirectory, adminOrigin, sendResetEmail } = {}) {
+export function createApp(store, { production = false, origins = [5173, 5174, 5175].flatMap(port => [`http://localhost:${port}`, `http://127.0.0.1:${port}`]), staticDirectory, adminOrigin, sendResetEmail } = {}) {
   const { db, directory } = store;
   const app = express();
   app.disable("x-powered-by");
@@ -46,7 +47,11 @@ export function createApp(store, { production = false, origins = ["http://localh
     next();
   });
   const loginLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false, message: { error: "محاولات كثيرة. حاول بعد 15 دقيقة" } });
-  app.get("/api/health", (req, res) => res.json({ status: "healthy" }));
+  app.get("/api/health", (req, res) => {
+    db.prepare("SELECT 1").get();
+    res.json({ status: "healthy", database: "connected" });
+  });
+  app.use("/api/v1", createOperationsRouter(db, { origins }));
   app.get("/api/content", (req, res) => {
     const row = db.prepare("SELECT published,published_revision,published_at FROM content WHERE id=1").get();
     res.json({ content: publicContent(JSON.parse(row.published)), revision: row.published_revision, publishedAt: row.published_at, managedMenu: row.published_revision > 1 });

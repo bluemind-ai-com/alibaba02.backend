@@ -1,0 +1,96 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import bcrypt from "bcryptjs";
+import { Pool } from "pg";
+import { createPostgresApp, migrate } from "../postgres-server.js";
+
+const connectionString = process.env.TEST_DATABASE_URL;
+test("PostgreSQL order lifecycle, persistence and authorization", { skip: !connectionString }, async () => {
+  const schema = `test_${randomBytes(8).toString("hex")}`;
+  const admin = new Pool({ connectionString, max: 2 });
+  let pool, server;
+  try {
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    pool = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 4 });
+    await migrate(pool);
+    const app = createPostgresApp(pool, { origins: ["http://localhost:5173"] });
+    server = app.listen(0, "127.0.0.1");
+    await new Promise(resolve => server.once("listening", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const request = async (path, { method = "GET", token, body, key, origin = "http://localhost:5173" } = {}) => {
+      const response = await fetch(`${base}${path}`, { method, headers: {
+        origin, ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body ? { "content-type": "application/json" } : {}),
+        ...(key ? { "idempotency-key": key } : {}),
+      }, body: body ? JSON.stringify(body) : undefined });
+      return { status: response.status, data: await response.json() };
+    };
+    const password = `A-${randomBytes(20).toString("hex")}`;
+    const hashed = await bcrypt.hash(password, 12);
+    const account = async (role, email) => (await pool.query("INSERT INTO operational_accounts(email,password_hash,role) VALUES($1,$2,$3) RETURNING id", [email, hashed, role])).rows[0].id;
+    const buyerId = await account("customer", "buyer@test.invalid");
+    await account("customer", "other@test.invalid");
+    await account("staff", "staff@test.invalid");
+    const driverId = await account("driver", "driver@test.invalid");
+    await account("manager", "manager@test.invalid");
+    await pool.query("INSERT INTO customer_profiles(account_id,display_name) VALUES($1,'Buyer')", [buyerId]);
+    await pool.query("INSERT INTO product_categories(id,name) VALUES('food','Food')");
+    await pool.query("INSERT INTO operational_products(id,category_id,name,price_ore) VALUES('meal','food','Meal',14000)");
+    await pool.query("INSERT INTO operational_product_options(id,product_id,name,price_ore) VALUES('extra','meal','Extra',2000)");
+    const login = async email => {
+      const response = await request("/api/v1/auth/login", { method: "POST", body: { email, password } });
+      assert.equal(response.status, 200);
+      return response.data.token;
+    };
+    const buyer = await login("buyer@test.invalid"), other = await login("other@test.invalid");
+    const staff = await login("staff@test.invalid"), driver = await login("driver@test.invalid");
+    const manager = await login("manager@test.invalid");
+    assert.equal((await request("/api/health")).status, 200);
+    assert.equal((await request("/api/v1/orders")).status, 401);
+    assert.equal((await request("/api/v1/orders", { token: driver })).status, 403);
+    assert.equal((await request("/api/v1/orders", { token: staff, origin: "https://unapproved.invalid" })).status, 403);
+    const input = { fulfilment: "delivery", items: [{ productId: "meal", quantity: 2, optionIds: ["extra"] }],
+      delivery: { address: "Examplegatan 1", contactPhone: "0000000000" } };
+    const create = (body, key = "postgres-idempotency-0001") => request("/api/v1/orders", { method: "POST", token: buyer, body, key });
+    assert.equal((await create({ ...input, totalOre: 1 })).status, 400);
+    const created = await create(input);
+    assert.equal(created.status, 201);
+    assert.equal(created.data.total_ore, 32000);
+    assert.equal(created.data.order_number, 1);
+    assert.equal(created.data.payment_status, "pending");
+    assert.equal((await create(input)).status, 200);
+    assert.equal((await create({ ...input, items: [{ productId: "meal", quantity: 1 }] })).status, 409);
+    const id = created.data.id, deliveryId = created.data.delivery.id;
+    assert.equal((await request(`/api/v1/orders/${id}`, { token: other })).status, 403);
+    assert.equal((await request(`/api/v1/orders/${id}/accept`, { method: "POST", token: buyer, body: { preparationMinutes: 5 } })).status, 403);
+    const accepted = await request(`/api/v1/orders/${id}/accept`, { method: "POST", token: staff, body: { preparationMinutes: 5 } });
+    assert.equal(accepted.data.status, "preparing");
+    assert.equal(new Date(accepted.data.preparation_ends_at).getTime() - new Date(accepted.data.accepted_at).getTime(), 300000);
+    assert.equal((await request(`/api/v1/orders/${id}/complete`, { method: "POST", token: staff })).status, 409);
+    assert.equal((await request(`/api/v1/orders/${id}/ready`, { method: "POST", token: staff })).data.status, "ready");
+    assert.equal((await request(`/api/v1/orders/${id}/assign-driver`, { method: "POST", token: staff, body: { driverAccountId: driverId } })).status, 200);
+    assert.equal((await request("/api/v1/my/deliveries", { token: driver })).data.deliveries[0].id, deliveryId);
+    assert.equal((await request(`/api/v1/deliveries/${deliveryId}/pickup`, { method: "POST", token: driver })).data.status, "picked");
+    assert.equal((await request(`/api/v1/deliveries/${deliveryId}/en-route`, { method: "POST", token: driver })).data.status, "en_route");
+    assert.equal((await request(`/api/v1/deliveries/${deliveryId}/deliver`, { method: "POST", token: driver })).data.status, "delivered");
+    assert.equal((await request(`/api/v1/deliveries/${deliveryId}/deliver`, { method: "POST", token: driver })).status, 409);
+    assert.equal((await request("/api/v1/analytics/sales", { token: manager })).data.sales_ore, 0);
+    assert.equal((await request("/api/v1/payments/confirm", { method: "POST", token: buyer, body: { orderId: id } })).status, 404);
+    await pool.query("UPDATE operational_payments SET status='paid' WHERE order_id=$1", [id]);
+    await pool.query("UPDATE operational_products SET price_ore=1 WHERE id='meal'");
+    const sales = (await request("/api/v1/analytics/sales", { token: manager })).data;
+    assert.equal(sales.orders, 1); assert.equal(sales.sales_ore, 32000);
+    assert.equal(sales.products[0].quantity, 2);
+    await new Promise(resolve => server.close(resolve)); server = null;
+    await pool.end(); pool = null;
+    const reopened = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 1 });
+    assert.equal((await reopened.query("SELECT status FROM operational_orders WHERE id=$1", [id])).rows[0].status, "delivered");
+    await reopened.end();
+  } finally {
+    if (server) await new Promise(resolve => server.close(resolve));
+    if (pool) await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.end();
+  }
+});
