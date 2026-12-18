@@ -4,7 +4,7 @@ import { rateLimit } from "express-rate-limit";
 import { Pool, types } from "pg";
 import bcrypt from "bcryptjs";
 import { z, ZodError } from "zod";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 types.setTypeParser(20, value => Number(value));
@@ -48,7 +48,7 @@ async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
 }
 
-export function createPostgresApp(pool, { origins = [], production = false } = {}) {
+export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "" } = {}) {
   const app = express();
   app.disable("x-powered-by");
   if (production) app.set("trust proxy", 1);
@@ -81,6 +81,22 @@ export function createPostgresApp(pool, { origins = [], production = false } = {
     try { await pool.query("SELECT 1"); res.json({ status: "healthy", database: "connected" }); }
     catch { res.status(503).json({ status: "unhealthy", database: "unavailable" }); }
   });
+  app.use("/api/v1/auth/bootstrap", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/auth/bootstrap", null, async (req, res) => {
+    const input = credentials.extend({ token: z.string().min(32).max(200) }).parse(req.body);
+    const candidate = Buffer.from(sha(input.token));
+    if (!bootstrapToken || !timingSafeEqual(candidate, Buffer.from(sha(bootstrapToken)))) throw deny(403, "Forbidden");
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    const account = await transaction(pool, async db => {
+      await db.query("SELECT pg_advisory_xact_lock(208946118)");
+      if (await one(db, "SELECT 1 FROM operational_accounts LIMIT 1")) throw deny(409, "Already initialized");
+      const row = await one(db, "INSERT INTO operational_accounts(email,password_hash,role) VALUES($1,$2,'manager') RETURNING id,email,role", [input.email, passwordHash]);
+      await db.query("INSERT INTO employee_profiles(account_id,display_name) VALUES($1,$2)", [row.id, input.email]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'bootstrap_manager')", [row.id]);
+      return row;
+    });
+    res.status(201).json({ user: account });
+  });
   app.use("/api/v1/auth/login", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false }));
   route("post", "/auth/login", null, async (req, res) => {
     const input = credentials.parse(req.body);
@@ -102,6 +118,17 @@ export function createPostgresApp(pool, { origins = [], production = false } = {
   route("post", "/auth/logout", ["customer", "staff", "driver", "manager"], async (req, res) => {
     await pool.query("DELETE FROM operational_sessions WHERE token_hash=$1", [req.tokenHash]);
     res.json({ success: true });
+  });
+  route("post", "/accounts", ["manager"], async (req, res) => {
+    const input = credentials.extend({ role: z.enum(["customer", "staff", "driver"]), displayName: z.string().trim().min(1).max(100) }).parse(req.body);
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    const account = await transaction(pool, async db => {
+      const row = await one(db, "INSERT INTO operational_accounts(email,password_hash,role) VALUES($1,$2,$3) RETURNING id,email,role", [input.email, passwordHash, input.role]);
+      await db.query(`INSERT INTO ${input.role === "customer" ? "customer_profiles" : "employee_profiles"}(account_id,display_name) VALUES($1,$2)`, [row.id, input.displayName]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'create_account','account',$2)", [req.operator.id, String(row.id)]);
+      return row;
+    });
+    res.status(201).json({ user: account });
   });
   route("get", "/catalog", ["customer", "staff", "manager"], async (req, res) => {
     const products = (await pool.query(`SELECT p.id,p.category_id,p.name,p.price_ore,p.currency,p.available,
@@ -258,9 +285,10 @@ export async function startPostgresServer() {
   const production = process.env.NODE_ENV === "production";
   const origins = (process.env.WEB_ORIGIN ?? "").split(",").map(x => x.trim()).filter(Boolean);
   if (production && (!origins.length || origins.some(x => !/^https:\/\/[^/]+$/.test(x)))) throw new Error("WEB_ORIGIN must contain exact HTTPS origins");
+  if (production && (!process.env.BOOTSTRAP_TOKEN || process.env.BOOTSTRAP_TOKEN.length < 32)) throw new Error("BOOTSTRAP_TOKEN must be configured");
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
-  const app = createPostgresApp(pool, { origins, production });
+  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
   return { app, pool, server };

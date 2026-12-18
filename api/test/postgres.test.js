@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import bcrypt from "bcryptjs";
 import { Pool } from "pg";
 import { createPostgresApp, migrate } from "../postgres-server.js";
 
@@ -14,7 +13,8 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     await admin.query(`CREATE SCHEMA ${schema}`);
     pool = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 4 });
     await migrate(pool);
-    const app = createPostgresApp(pool, { origins: ["http://localhost:5173"] });
+    const bootstrapToken = randomBytes(32).toString("hex");
+    const app = createPostgresApp(pool, { origins: ["http://localhost:5173"], bootstrapToken });
     server = app.listen(0, "127.0.0.1");
     await new Promise(resolve => server.once("listening", resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -27,14 +27,19 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
       return { status: response.status, data: await response.json() };
     };
     const password = `A-${randomBytes(20).toString("hex")}`;
-    const hashed = await bcrypt.hash(password, 12);
-    const account = async (role, email) => (await pool.query("INSERT INTO operational_accounts(email,password_hash,role) VALUES($1,$2,$3) RETURNING id", [email, hashed, role])).rows[0].id;
-    const buyerId = await account("customer", "buyer@test.invalid");
+    assert.equal((await request("/api/v1/auth/bootstrap", { method: "POST", body: { token: "wrong-token".repeat(4), email: "manager@test.invalid", password } })).status, 403);
+    assert.equal((await request("/api/v1/auth/bootstrap", { method: "POST", body: { token: bootstrapToken, email: "manager@test.invalid", password } })).status, 201);
+    assert.equal((await request("/api/v1/auth/bootstrap", { method: "POST", body: { token: bootstrapToken, email: "manager2@test.invalid", password } })).status, 409);
+    const manager = (await request("/api/v1/auth/login", { method: "POST", body: { email: "manager@test.invalid", password } })).data.token;
+    const account = async (role, email) => {
+      const response = await request("/api/v1/accounts", { method: "POST", token: manager, body: { role, email, password, displayName: role } });
+      assert.equal(response.status, 201);
+      return response.data.user.id;
+    };
+    await account("customer", "buyer@test.invalid");
     await account("customer", "other@test.invalid");
     await account("staff", "staff@test.invalid");
     const driverId = await account("driver", "driver@test.invalid");
-    await account("manager", "manager@test.invalid");
-    await pool.query("INSERT INTO customer_profiles(account_id,display_name) VALUES($1,'Buyer')", [buyerId]);
     await pool.query("INSERT INTO product_categories(id,name) VALUES('food','Food')");
     await pool.query("INSERT INTO operational_products(id,category_id,name,price_ore) VALUES('meal','food','Meal',14000)");
     await pool.query("INSERT INTO operational_product_options(id,product_id,name,price_ore) VALUES('extra','meal','Extra',2000)");
@@ -45,7 +50,6 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     };
     const buyer = await login("buyer@test.invalid"), other = await login("other@test.invalid");
     const staff = await login("staff@test.invalid"), driver = await login("driver@test.invalid");
-    const manager = await login("manager@test.invalid");
     assert.equal((await request("/api/health")).status, 200);
     assert.equal((await request("/api/v1/orders")).status, 401);
     assert.equal((await request("/api/v1/orders", { token: driver })).status, 403);
