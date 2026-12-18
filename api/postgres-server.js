@@ -34,9 +34,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4]) {
+    for (const version of [1, 2, 4, 5]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -213,7 +213,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   app.use("/api/v1/my/complaints", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
   route("post", "/my/complaints", ["customer"], async (req, res) => {
-    const input = z.object({ category: z.enum(["order", "food", "delivery", "other"]), orderNumber: z.number().int().positive().optional(), details: z.string().trim().min(10).max(2000) }).strict().parse(req.body);
+    const input = z.object({ category: z.enum(["order", "food", "delivery", "other", "complaint", "suggestion", "praise"]), orderNumber: z.number().int().positive().optional(), details: z.string().trim().min(10).max(2000) }).strict().parse(req.body);
     const complaint = await transaction(pool, async db => {
       const order = input.orderNumber ? await one(db, `SELECT o.id FROM operational_orders o JOIN customer_profiles c ON c.id=o.customer_id
         WHERE o.order_number=$1 AND c.account_id=$2`, [input.orderNumber, req.operator.id]) : null;

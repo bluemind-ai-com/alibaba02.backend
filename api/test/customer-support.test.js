@@ -36,8 +36,10 @@ test("customer profile and complaint routes enforce ownership and persist only s
     assert.equal(profile.phone, "070 123 4567");
     assert.equal((await request("/my/complaints", { category: "order", orderNumber: 99, details: "A valid complaint" })).status, 400);
     assert.equal(complaints.length, 0);
-    assert.equal((await request("/my/complaints", { category: "order", orderNumber: 42, details: "A valid complaint" })).status, 201);
-    assert.equal(complaints.length, 1);
+    for (const category of ["complaint", "suggestion", "praise", "other"]) {
+      assert.equal((await request("/my/complaints", { category, ...(category === "complaint" ? { orderNumber: 42 } : {}), details: "A valid feedback message" })).status, 201);
+    }
+    assert.equal(complaints.length, 4);
     assert.equal(complaints[0].accountId, 1);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
