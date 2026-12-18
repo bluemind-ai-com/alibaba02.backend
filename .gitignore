@@ -1,4 +1,7 @@
 api/node_modules/
 api/.data/
 api/.env*
+.env*
+.local-secrets/
+Alibaba-auth-credentials*.json
 api/coverage/

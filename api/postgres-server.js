@@ -3,6 +3,7 @@ import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import { Pool, types } from "pg";
 import bcrypt from "bcryptjs";
+import { OAuth2Client } from "google-auth-library";
 import { z, ZodError } from "zod";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -33,9 +34,11 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=1")) return;
-    await db.query(await readFile(new URL("./postgres/001_operations.sql", import.meta.url), "utf8"));
-    await db.query("INSERT INTO schema_migrations(version) VALUES(1)");
+    for (const version of [1, 2]) {
+      if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
+      await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${version === 1 ? "operations" : "google_identity"}.sql`, import.meta.url), "utf8"));
+      await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
+    }
   });
 }
 async function details(db, orderId) {
@@ -53,8 +56,9 @@ async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
 }
 
-export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "" } = {}) {
+export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "" } = {}) {
   const app = express();
+  const googleClient = googleClientId ? new OAuth2Client(googleClientId) : null;
   const failedLogins = new Map();
   app.disable("x-powered-by");
   if (production) app.set("trust proxy", 1);
@@ -105,6 +109,48 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   app.use("/api/v1/auth/login", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false, message: { error: loginFailure } }));
   app.use("/api/v1/auth/register", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
+  app.use("/api/v1/auth/google", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/auth/google/challenge", null, async (req, res) => {
+    if (!googleClient) throw deny(503, "Google-inloggning är inte tillgänglig just nu.");
+    const nonce = randomBytes(32).toString("hex");
+    await pool.query("DELETE FROM operational_google_challenges WHERE expires_at<=now()");
+    await pool.query("INSERT INTO operational_google_challenges(nonce_hash,expires_at) VALUES($1,now()+interval '5 minutes')", [sha(nonce)]);
+    res.json({ nonce });
+  });
+  route("post", "/auth/google", null, async (req, res) => {
+    if (!googleClient) throw deny(503, "Google-inloggning är inte tillgänglig just nu.");
+    const failure = "Google-inloggningen misslyckades. Försök igen.";
+    const input = z.object({ credential: z.string().min(100).max(8192) }).strict().safeParse(req.body);
+    if (!input.success) throw deny(401, failure);
+    let payload;
+    try { payload = (await googleClient.verifyIdToken({ idToken: input.data.credential, audience: googleClientId })).getPayload(); }
+    catch { throw deny(401, failure); }
+    if (!payload || !["accounts.google.com", "https://accounts.google.com"].includes(payload.iss)
+      || payload.aud !== googleClientId || (payload.azp && payload.azp !== googleClientId)
+      || !payload.exp || payload.exp <= Date.now() / 1000 || !payload.sub || !payload.email_verified
+      || !payload.email || !payload.nonce || !/^[a-f0-9]{64}$/.test(payload.nonce)) throw deny(401, failure);
+    const email = z.email().max(160).safeParse(payload.email.toLowerCase());
+    if (!email.success) throw deny(401, failure);
+    const result = await transaction(pool, async db => {
+      const challenge = await one(db, "DELETE FROM operational_google_challenges WHERE nonce_hash=$1 AND expires_at>now() RETURNING nonce_hash", [sha(payload.nonce)]);
+      if (!challenge) throw deny(401, failure);
+      await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [payload.sub]);
+      let account = await one(db, "SELECT id,email,role,active FROM operational_accounts WHERE google_subject=$1", [payload.sub]);
+      if (!account) {
+        if (await one(db, "SELECT 1 FROM operational_accounts WHERE email=$1", [email.data])) throw deny(409, "Ett konto med denna e-postadress finns redan. Logga in med din tidigare metod.");
+        const unusablePasswordHash = await bcrypt.hash(randomBytes(32).toString("hex"), 12);
+        account = await one(db, "INSERT INTO operational_accounts(email,password_hash,role,google_subject) VALUES($1,$2,'customer',$3) RETURNING id,email,role,active", [email.data, unusablePasswordHash, payload.sub]);
+        await db.query("INSERT INTO customer_profiles(account_id,display_name) VALUES($1,$2)", [account.id, String(payload.name || email.data.split("@")[0]).slice(0, 100)]);
+        await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'register_google_customer')", [account.id]);
+      }
+      if (!account.active || account.role !== "customer") throw deny(403, failure);
+      const token = randomBytes(32).toString("hex");
+      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'login_google')", [account.id]);
+      return { account, token };
+    });
+    res.json({ token: result.token, expiresInSeconds: 28800, user: { id: result.account.id, email: result.account.email, role: result.account.role } });
+  });
   route("post", "/auth/register", null, async (req, res) => {
     const input = registration.parse(req.body);
     const passwordHash = await bcrypt.hash(input.password, 12);
@@ -342,7 +388,7 @@ export async function startPostgresServer() {
   if (production && (!process.env.BOOTSTRAP_TOKEN || process.env.BOOTSTRAP_TOKEN.length < 32)) throw new Error("BOOTSTRAP_TOKEN must be configured");
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
-  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN });
+  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "" });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
   return { app, pool, server };
