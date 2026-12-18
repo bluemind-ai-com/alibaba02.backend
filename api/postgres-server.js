@@ -6,6 +6,8 @@ import bcrypt from "bcryptjs";
 import { z, ZodError } from "zod";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -294,4 +296,4 @@ export async function startPostgresServer() {
   return { app, pool, server };
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file:///${process.argv[1].replaceAll("\\", "/")}`).href) startPostgresServer().catch(error => { console.error("Startup failed", { code: error.code ?? "config" }); process.exit(1); });
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) startPostgresServer().catch(error => { console.error("Startup failed", { code: error.code ?? "config" }); process.exit(1); });
