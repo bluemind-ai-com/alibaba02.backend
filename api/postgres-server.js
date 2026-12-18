@@ -168,6 +168,22 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     });
     res.status(201).json({ user: account });
   });
+  app.use("/api/v1/accounts/:id/password", rateLimit({ windowMs: 900_000, limit: 6, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/accounts/:id/password", ["manager"], async (req, res) => {
+    const id = z.coerce.number().int().positive().parse(req.params.id);
+    const input = z.object({ currentPassword: z.string().min(1), password: z.string().min(20).max(128) }).strict().parse(req.body);
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    await transaction(pool, async db => {
+      const manager = await one(db, "SELECT password_hash FROM operational_accounts WHERE id=$1 AND role='manager' AND active=true FOR UPDATE", [req.operator.id]);
+      if (!manager || !(await bcrypt.compare(input.currentPassword, manager.password_hash))) throw deny(403, "Forbidden");
+      const account = await one(db, "SELECT id FROM operational_accounts WHERE id=$1 AND active=true FOR UPDATE", [id]);
+      if (!account) throw deny(404, "Account not found");
+      await db.query("UPDATE operational_accounts SET password_hash=$1 WHERE id=$2", [passwordHash, id]);
+      await db.query("DELETE FROM operational_sessions WHERE account_id=$1", [id]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'rotate_password','account',$2)", [req.operator.id, String(id)]);
+    });
+    res.json({ success: true });
+  });
   route("get", "/catalog", ["customer", "staff", "manager"], async (req, res) => {
     const products = (await pool.query(`SELECT p.id,p.category_id,p.name,p.price_ore,p.currency,p.available,
       COALESCE(json_agg(json_build_object('id',x.id,'name',x.name,'price_ore',x.price_ore) ORDER BY x.name) FILTER (WHERE x.id IS NOT NULL),'[]'::json) AS options
