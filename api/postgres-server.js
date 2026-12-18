@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
+const loginFailure = "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.";
+const dummyHash = "$2b$12$4Gwnp9E5VfI3wZpETdZN7ePz1r0dVX/cfyTbTmzN8KkLKup3ou1Ey";
 const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) }).strict();
 const registration = credentials.extend({ displayName: z.string().trim().min(1).max(100) });
 const item = z.object({ productId: z.string().regex(/^[\w-]{1,80}$/), quantity: z.number().int().min(1).max(99), optionIds: z.array(z.string().regex(/^[\w-]{1,80}$/)).max(20).default([]) }).strict();
@@ -101,7 +103,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     });
     res.status(201).json({ user: account });
   });
-  app.use("/api/v1/auth/login", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false }));
+  app.use("/api/v1/auth/login", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false, message: { error: loginFailure } }));
   app.use("/api/v1/auth/register", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
   route("post", "/auth/register", null, async (req, res) => {
     const input = registration.parse(req.body);
@@ -118,18 +120,24 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("post", "/auth/login", null, async (req, res) => {
     const started = Date.now();
-    const input = credentials.parse(req.body);
+    const parsed = credentials.safeParse(req.body);
+    if (!parsed.success) {
+      await bcrypt.compare(String(req.body?.password ?? ""), dummyHash);
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, 300 - (Date.now() - started))));
+      throw deny(401, loginFailure);
+    }
+    const input = parsed.data;
     const attemptKey = sha(`${req.ip}:${input.email}`);
     const prior = failedLogins.get(attemptKey);
     const failures = prior && prior.until > Date.now() ? prior.count : 0;
     const account = await one(pool, "SELECT id,email,password_hash,role FROM operational_accounts WHERE email=$1 AND active=true", [input.email]);
-    const valid = await bcrypt.compare(input.password, account?.password_hash ?? "$2b$12$4Gwnp9E5VfI3wZpETdZN7ePz1r0dVX/cfyTbTmzN8KkLKup3ou1Ey");
+    const valid = await bcrypt.compare(input.password, account?.password_hash ?? dummyHash);
     if (!account || !valid) {
       failedLogins.set(attemptKey, { count: failures + 1, until: Date.now() + 900_000 });
       if (failedLogins.size > 5000) for (const [key, value] of failedLogins) if (value.until < Date.now()) failedLogins.delete(key);
       await pool.query("INSERT INTO operational_audit(action) VALUES('login_failed')");
       await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(3000, 300 * 2 ** Math.min(failures, 4)) - (Date.now() - started))));
-      throw deny(401, "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.");
+      throw deny(401, loginFailure);
     }
     failedLogins.delete(attemptKey);
     const token = randomBytes(32).toString("hex");
