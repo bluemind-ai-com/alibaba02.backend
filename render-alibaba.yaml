@@ -25,7 +25,7 @@ projects:
               - key: NODE_ENV
                 value: production
               - key: WEB_ORIGIN
-                value: https://alibaba-orders-beta.vercel.app
+                value: https://alibaba01.vercel.app,https://alibaba-orders-beta.vercel.app,https://alibaba-delivery.vercel.app
               - key: BOOTSTRAP_TOKEN
                 generateValue: true
               - key: DATABASE_URL

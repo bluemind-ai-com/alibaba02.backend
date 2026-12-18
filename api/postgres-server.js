@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
 const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) }).strict();
+const registration = credentials.extend({ displayName: z.string().trim().min(1).max(100) });
 const item = z.object({ productId: z.string().regex(/^[\w-]{1,80}$/), quantity: z.number().int().min(1).max(99), optionIds: z.array(z.string().regex(/^[\w-]{1,80}$/)).max(20).default([]) }).strict();
 const orderInput = z.object({ fulfilment: z.enum(["dine_in", "pickup", "delivery"]), customerName: z.string().trim().min(1).max(100).optional(), items: z.array(item).min(1).max(50), delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40), instructions: z.string().trim().max(500).default("") }).strict().optional() }).strict().superRefine((x, ctx) => {
   if ((x.fulfilment === "delivery") !== Boolean(x.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
@@ -52,6 +53,7 @@ async function event(db, id, status, actor) {
 
 export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "" } = {}) {
   const app = express();
+  const failedLogins = new Map();
   app.disable("x-powered-by");
   if (production) app.set("trust proxy", 1);
   app.use(helmet());
@@ -100,14 +102,36 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.status(201).json({ user: account });
   });
   app.use("/api/v1/auth/login", rateLimit({ windowMs: 900_000, limit: 10, standardHeaders: "draft-8", legacyHeaders: false }));
+  app.use("/api/v1/auth/register", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/auth/register", null, async (req, res) => {
+    const input = registration.parse(req.body);
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    const result = await transaction(pool, async db => {
+      const account = await one(db, "INSERT INTO operational_accounts(email,password_hash,role) VALUES($1,$2,'customer') RETURNING id,email,role", [input.email, passwordHash]);
+      await db.query("INSERT INTO customer_profiles(account_id,display_name) VALUES($1,$2)", [account.id, input.displayName]);
+      const token = randomBytes(32).toString("hex");
+      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'register_customer')", [account.id]);
+      return { account, token };
+    });
+    res.status(201).json({ token: result.token, expiresInSeconds: 28800, user: result.account });
+  });
   route("post", "/auth/login", null, async (req, res) => {
+    const started = Date.now();
     const input = credentials.parse(req.body);
+    const attemptKey = sha(`${req.ip}:${input.email}`);
+    const prior = failedLogins.get(attemptKey);
+    const failures = prior && prior.until > Date.now() ? prior.count : 0;
     const account = await one(pool, "SELECT id,email,password_hash,role FROM operational_accounts WHERE email=$1 AND active=true", [input.email]);
     const valid = await bcrypt.compare(input.password, account?.password_hash ?? "$2b$12$4Gwnp9E5VfI3wZpETdZN7ePz1r0dVX/cfyTbTmzN8KkLKup3ou1Ey");
     if (!account || !valid) {
+      failedLogins.set(attemptKey, { count: failures + 1, until: Date.now() + 900_000 });
+      if (failedLogins.size > 5000) for (const [key, value] of failedLogins) if (value.until < Date.now()) failedLogins.delete(key);
       await pool.query("INSERT INTO operational_audit(action) VALUES('login_failed')");
-      throw deny(401, "Invalid credentials");
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(3000, 300 * 2 ** Math.min(failures, 4)) - (Date.now() - started))));
+      throw deny(401, "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.");
     }
+    failedLogins.delete(attemptKey);
     const token = randomBytes(32).toString("hex");
     await transaction(pool, async db => {
       await db.query("DELETE FROM operational_sessions WHERE expires_at<=now()");
@@ -117,6 +141,10 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.json({ token, expiresInSeconds: 28800, user: { id: account.id, email: account.email, role: account.role } });
   });
   route("get", "/auth/me", ["customer", "staff", "driver", "manager"], async (req, res) => res.json({ user: req.operator }));
+  route("get", "/my/profile", ["customer"], async (req, res) => {
+    const profile = await one(pool, "SELECT a.email,c.display_name,c.phone FROM customer_profiles c JOIN operational_accounts a ON a.id=c.account_id WHERE a.id=$1", [req.operator.id]);
+    res.json({ profile: required(profile, "Profile not found") });
+  });
   route("post", "/auth/logout", ["customer", "staff", "driver", "manager"], async (req, res) => {
     await pool.query("DELETE FROM operational_sessions WHERE token_hash=$1", [req.tokenHash]);
     res.json({ success: true });

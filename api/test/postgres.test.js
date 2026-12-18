@@ -30,6 +30,12 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     assert.equal((await request("/api/v1/auth/bootstrap", { method: "POST", body: { token: "wrong-token".repeat(4), email: "manager@test.invalid", password } })).status, 403);
     assert.equal((await request("/api/v1/auth/bootstrap", { method: "POST", body: { token: bootstrapToken, email: "manager@test.invalid", password } })).status, 201);
     assert.equal((await request("/api/v1/auth/bootstrap", { method: "POST", body: { token: bootstrapToken, email: "manager2@test.invalid", password } })).status, 409);
+    const registered = await request("/api/v1/auth/register", { method: "POST", body: { email: "self@test.invalid", password, displayName: "Self" } });
+    assert.equal(registered.status, 201);
+    assert.equal(registered.data.user.role, "customer");
+    assert.equal((await request("/api/v1/my/profile", { token: registered.data.token })).data.profile.display_name, "Self");
+    assert.equal((await request("/api/v1/orders", { token: registered.data.token })).status, 403);
+    assert.equal((await request("/api/v1/auth/login", { method: "POST", body: { email: "self@test.invalid", password: "WrongPassword123" } })).data.error, "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.");
     const manager = (await request("/api/v1/auth/login", { method: "POST", body: { email: "manager@test.invalid", password } })).data.token;
     const account = async (role, email) => {
       const response = await request("/api/v1/accounts", { method: "POST", token: manager, body: { role, email, password, displayName: role } });
