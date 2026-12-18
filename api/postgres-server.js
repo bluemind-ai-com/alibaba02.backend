@@ -4,6 +4,8 @@ import { rateLimit } from "express-rate-limit";
 import { Pool, types } from "pg";
 import bcrypt from "bcryptjs";
 import { OAuth2Client } from "google-auth-library";
+import multer from "multer";
+import sharp from "sharp";
 import { z, ZodError } from "zod";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -34,9 +36,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5]) {
+    for (const version of [1, 2, 4, 5, 6]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -60,6 +62,7 @@ async function event(db, id, status, actor) {
 export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "" } = {}) {
   const app = express();
   const googleClient = googleClientId ? new OAuth2Client(googleClientId) : null;
+  const avatarUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1 } }).single("image");
   const failedLogins = new Map();
   app.disable("x-powered-by");
   if (production) app.set("trust proxy", 1);
@@ -145,6 +148,9 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
         await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'register_google_customer')", [account.id]);
       }
       if (!account.active || account.role !== "customer") throw deny(403, failure);
+      if (typeof payload.picture === "string" && /^https:\/\/lh[0-9]+\.googleusercontent\.com\//.test(payload.picture)) {
+        await db.query("UPDATE customer_profiles SET google_picture_url=$2 WHERE account_id=$1", [account.id, payload.picture.slice(0, 500)]);
+      }
       const token = randomBytes(32).toString("hex");
       await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
       await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'login_google')", [account.id]);
@@ -197,7 +203,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/auth/me", ["customer", "staff", "driver", "manager"], async (req, res) => res.json({ user: req.operator }));
   route("get", "/my/profile", ["customer"], async (req, res) => {
-    const profile = await one(pool, "SELECT a.email,c.display_name,c.phone FROM customer_profiles c JOIN operational_accounts a ON a.id=c.account_id WHERE a.id=$1", [req.operator.id]);
+    const profile = await one(pool, "SELECT a.email,c.display_name,c.phone,(c.avatar_image IS NOT NULL) AS has_avatar,c.google_picture_url FROM customer_profiles c JOIN operational_accounts a ON a.id=c.account_id WHERE a.id=$1", [req.operator.id]);
     res.json({ profile: required(profile, "Profile not found") });
   });
   route("post", "/my/profile", ["customer"], async (req, res) => {
@@ -210,6 +216,25 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       return updated;
     });
     res.json({ profile: { email: req.operator.email, ...profile } });
+  });
+  route("get", "/my/profile/avatar", ["customer"], async (req, res) => {
+    const row = await one(pool, "SELECT avatar_image FROM customer_profiles WHERE account_id=$1", [req.operator.id]);
+    if (!row?.avatar_image) throw deny(404, "Image not found");
+    res.type("image/webp").send(row.avatar_image);
+  });
+  app.use("/api/v1/my/profile/avatar", rateLimit({ windowMs: 900_000, limit: 12, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/my/profile/avatar", ["customer"], async (req, res) => {
+    await new Promise((resolve, reject) => avatarUpload(req, res, error => error ? reject(error) : resolve()));
+    if (!req.file || !["image/jpeg", "image/png", "image/webp"].includes(req.file.mimetype)) throw deny(400, "Invalid image");
+    let image;
+    try { image = await sharp(req.file.buffer, { limitInputPixels: 16_000_000 }).rotate().resize(256, 256, { fit: "cover" }).webp({ quality: 82 }).toBuffer(); }
+    catch { throw deny(400, "Invalid image"); }
+    await pool.query("UPDATE customer_profiles SET avatar_image=$2 WHERE account_id=$1", [req.operator.id, image]);
+    res.status(201).json({ has_avatar: true });
+  });
+  route("post", "/my/profile/avatar/remove", ["customer"], async (req, res) => {
+    await pool.query("UPDATE customer_profiles SET avatar_image=NULL WHERE account_id=$1", [req.operator.id]);
+    res.json({ has_avatar: false });
   });
   app.use("/api/v1/my/complaints", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
   route("post", "/my/complaints", ["customer"], async (req, res) => {
@@ -396,6 +421,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     if (res.headersSent) return next(error);
     if (error instanceof SyntaxError && "body" in error) return res.status(400).json({ error: "Invalid JSON" });
     if (error instanceof ZodError) return res.status(400).json({ error: "Invalid request", fields: error.issues.map(x => x.path.join(".")) });
+    if (error instanceof multer.MulterError) return res.status(error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: "Invalid image" });
     if (error.status) return res.status(error.status).json({ error: error.message });
     if (error.code === "23505") return res.status(409).json({ error: "Conflict" });
     console.error("Request failed", { code: error.code ?? "internal", path: req.path });
