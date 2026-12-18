@@ -34,9 +34,10 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2]) {
+    for (const version of [1, 2, 4]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${version === 1 ? "operations" : "google_identity"}.sql`, import.meta.url), "utf8"));
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support" }[version];
+      await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
   });
@@ -198,6 +199,29 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   route("get", "/my/profile", ["customer"], async (req, res) => {
     const profile = await one(pool, "SELECT a.email,c.display_name,c.phone FROM customer_profiles c JOIN operational_accounts a ON a.id=c.account_id WHERE a.id=$1", [req.operator.id]);
     res.json({ profile: required(profile, "Profile not found") });
+  });
+  route("post", "/my/profile", ["customer"], async (req, res) => {
+    const input = z.object({ displayName: z.string().trim().min(1).max(100), phone: z.union([z.string().trim().regex(/^[+0-9 ()-]{6,30}$/), z.literal("")]) }).strict().parse(req.body);
+    const profile = await transaction(pool, async db => {
+      const updated = await one(db, `UPDATE customer_profiles SET display_name=$2,phone=$3 WHERE account_id=$1
+        RETURNING display_name,phone`, [req.operator.id, input.displayName, input.phone || null]);
+      if (!updated) throw deny(404, "Profile not found");
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'update_profile','customer',$2)", [req.operator.id, String(req.operator.id)]);
+      return updated;
+    });
+    res.json({ profile: { email: req.operator.email, ...profile } });
+  });
+  app.use("/api/v1/my/complaints", rateLimit({ windowMs: 900_000, limit: 5, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/my/complaints", ["customer"], async (req, res) => {
+    const input = z.object({ category: z.enum(["order", "food", "delivery", "other"]), orderNumber: z.number().int().positive().optional(), details: z.string().trim().min(10).max(2000) }).strict().parse(req.body);
+    const complaint = await transaction(pool, async db => {
+      const order = input.orderNumber ? await one(db, `SELECT o.id FROM operational_orders o JOIN customer_profiles c ON c.id=o.customer_id
+        WHERE o.order_number=$1 AND c.account_id=$2`, [input.orderNumber, req.operator.id]) : null;
+      if (input.orderNumber && !order) throw deny(400, "Order number is not available");
+      return one(db, `INSERT INTO customer_complaints(id,account_id,order_id,category,details)
+        VALUES($1,$2,$3,$4,$5) RETURNING id,created_at`, [randomUUID(), req.operator.id, order?.id ?? null, input.category, input.details]);
+    });
+    res.status(201).json({ complaint });
   });
   route("post", "/auth/logout", ["customer", "staff", "driver", "manager"], async (req, res) => {
     await pool.query("DELETE FROM operational_sessions WHERE token_hash=$1", [req.tokenHash]);
