@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/*.test.js"
+    "test": "node shared-number-check.mjs && node --test test/*.test.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
@@ -20,5 +20,8 @@
     "pg": "^8.23.1",
     "sharp": "^0.35.6",
     "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3"
   }
 }

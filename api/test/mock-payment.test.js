@@ -16,12 +16,13 @@ test("test orders stay isolated and move once through preparation to delivery", 
   ]);
   const query = async (sql, params = []) => {
     if (["BEGIN", "COMMIT", "ROLLBACK"].includes(sql)) return { rows: [] };
+    if (sql.includes("pg_advisory_xact_lock")) return { rows: [] };
     if (sql.includes("FROM operational_sessions")) return { rows: actors.has(params[0]) ? [actors.get(params[0])] : [] };
     if (sql.includes("INSERT INTO customer_mock_orders")) {
       const [id, accountId, requestId, reference, paymentMethod, fulfilment, lines, totalOre, delivery] = params;
       const key = `${accountId}:${requestId}`;
       if (byRequest.has(key)) return { rows: [] };
-      const order = { id, account_id: accountId, reference, payment_method: paymentMethod, fulfilment, lines: JSON.parse(lines), total_ore: totalOre, delivery: delivery ? JSON.parse(delivery) : null, status: "new", created_at: new Date().toISOString(), customer_name: "Buyer", customer_email: "buyer@test.invalid" };
+      const order = { id, account_id: accountId, reference, order_number: saved.size + 1, order_source: "restaurant", payment_method: paymentMethod, fulfilment, lines: JSON.parse(lines), total_ore: totalOre, delivery: delivery ? JSON.parse(delivery) : null, status: "new", created_at: new Date().toISOString(), customer_name: "Buyer", customer_email: "buyer@test.invalid" };
       saved.set(id, order); byRequest.set(key, id);
       return { rows: [{ id }] };
     }
@@ -60,7 +61,9 @@ test("test orders stay isolated and move once through preparation to delivery", 
     const created = await request("/my/mock-payments", "a", body);
     assert.equal(created.status, 201);
     assert.equal(created.data.order.total_ore, 20000);
-    assert.equal((await request("/my/mock-payments", "a", body)).data.order.id, created.data.order.id);
+    const retry = await request("/my/mock-payments", "a", body);
+    assert.equal(retry.data.order.id, created.data.order.id);
+    assert.equal(retry.data.order.order_number, created.data.order.order_number);
     assert.equal(saved.size, 2);
     assert.equal((await request("/test/deliveries", "d")).data.deliveries.length, 0);
     assert.equal((await request("/test/orders", "d")).status, 403);

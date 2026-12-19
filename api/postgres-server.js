@@ -73,9 +73,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -92,7 +92,7 @@ async function details(db, orderId) {
   return { ...order, items, delivery, events };
 }
 async function mockDetails(db, id) {
-  return one(db, `SELECT m.id,m.reference,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
+  return one(db, `SELECT m.id,m.reference,m.order_number,m.order_source,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
     m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,c.display_name AS customer_name,a.email AS customer_email
     FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id
     LEFT JOIN customer_profiles c ON c.account_id=a.id WHERE m.id=$1`, [id]);
@@ -347,12 +347,12 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/my/mock-orders", ["customer"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const orders = (await pool.query("SELECT id,reference,payment_method,mock_payment_status,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at,picked_at,en_route_at,delivered_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
+    const orders = (await pool.query("SELECT id,reference,order_number,order_source,payment_method,mock_payment_status,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at,picked_at,en_route_at,delivered_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
     res.json({ orders: orders.map(order => ({ ...order, demoOnly: true })) });
   });
   route("get", "/my/mock-order-events", ["customer"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const events = (await pool.query(`SELECT e.id,e.status,e.created_at,m.reference,m.fulfilment
+    const events = (await pool.query(`SELECT e.id,e.status,e.created_at,m.reference,m.order_number,m.fulfilment
       FROM customer_mock_order_events e JOIN customer_mock_orders m ON m.id=e.order_id
       WHERE m.account_id=$1 AND e.status<>'new' ORDER BY e.created_at DESC LIMIT 100`, [req.operator.id])).rows;
     res.json({ events });
@@ -366,19 +366,21 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     const id = randomUUID();
     const reference = `DEMO-${randomBytes(6).toString("hex").toUpperCase()}`;
     const result = await transaction(pool, async db => {
+      await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`mock:${req.operator.id}:${input.requestId}`]);
+      const previous = await one(db, "SELECT id FROM customer_mock_orders WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
+      if (previous) return { created: false, order: await mockDetails(db, previous.id) };
       const created = await one(db, `INSERT INTO customer_mock_orders(id,account_id,request_id,reference,payment_method,fulfilment,lines,total_ore,delivery)
-        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb) ON CONFLICT (account_id,request_id) DO NOTHING RETURNING id`,
+        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb) RETURNING id`,
         [id, req.operator.id, input.requestId, reference, input.method, input.fulfilment, JSON.stringify(input.lines), total, input.delivery ? JSON.stringify(input.delivery) : null]);
-      if (created) await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,'new')", [created.id, req.operator.id]);
-      const row = created ?? await one(db, "SELECT id FROM customer_mock_orders WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
-      return { created: Boolean(created), order: await mockDetails(db, row.id) };
+      await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,'new')", [created.id, req.operator.id]);
+      return { created: true, order: await mockDetails(db, created.id) };
     });
     const order = result.order;
     res.status(result.created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: `mock_${order.mock_payment_status}` } });
   });
   route("get", "/test/orders", ["staff", "manager"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const orders = (await pool.query(`SELECT m.id,m.reference,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
+    const orders = (await pool.query(`SELECT m.id,m.reference,m.order_number,m.order_source,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
       m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,c.display_name AS customer_name,a.email AS customer_email
       FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
       ORDER BY m.created_at DESC LIMIT 100`)).rows;
@@ -411,7 +413,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/test/deliveries", ["driver"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const deliveries = (await pool.query(`SELECT m.id,m.reference,m.delivery,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,m.created_at,m.status,c.display_name AS customer_name
+    const deliveries = (await pool.query(`SELECT m.id,m.reference,m.order_number,m.order_source,m.delivery,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,m.created_at,m.status,c.display_name AS customer_name
       FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
       WHERE m.assigned_driver_account_id=$1 AND m.fulfilment='delivery' AND m.status IN ('ready','picked','en_route','delivered') ORDER BY m.ready_at DESC LIMIT 100`, [req.operator.id])).rows;
     res.json({ deliveries: deliveries.map(delivery => ({ ...delivery, demoOnly: true })) });
@@ -601,7 +603,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       const total = priced.reduce((sum, line) => sum + (line.product.price_ore + line.options.reduce((x, option) => x + option.price_ore, 0)) * line.quantity, 0);
       if (!Number.isSafeInteger(total) || total > 100_000_000) throw deny(400, "Order total exceeds limit");
       const id = randomUUID();
-      await db.query("INSERT INTO operational_orders(id,customer_id,status,fulfilment,total_ore) VALUES($1,$2,'new',$3,$4)", [id, customerId, input.fulfilment, total]);
+      await db.query("INSERT INTO operational_orders(id,customer_id,status,fulfilment,total_ore,order_source) VALUES($1,$2,'new',$3,$4,$5)", [id, customerId, input.fulfilment, total, req.operator.role === "customer" ? "restaurant" : "kassasystem"]);
       for (const line of priced) {
         const row = await one(db, "INSERT INTO operational_order_items(order_id,product_id,product_name,quantity,unit_price_ore) VALUES($1,$2,$3,$4,$5) RETURNING id", [id, line.product.id, line.product.name, line.quantity, line.product.price_ore]);
         for (const option of line.options) await db.query("INSERT INTO operational_order_item_options(item_id,option_id,option_name,unit_price_ore) VALUES($1,$2,$3,$4)", [row.id, option.id, option.name, option.price_ore]);
@@ -614,8 +616,8 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     });
     res.status(result.existing ? 200 : 201).json(result.order);
   });
-  route("get", "/orders", ["staff", "manager"], async (req, res) => res.json({ orders: (await pool.query("SELECT id,order_number,status,fulfilment,total_ore,currency,created_at,preparation_minutes,preparation_ends_at FROM operational_orders ORDER BY created_at DESC,order_number DESC LIMIT 100")).rows }));
-  route("get", "/my/orders", ["customer"], async (req, res) => res.json({ orders: (await pool.query("SELECT o.id,o.order_number,o.status,o.fulfilment,o.total_ore,o.currency,o.created_at FROM operational_orders o JOIN customer_profiles c ON c.id=o.customer_id WHERE c.account_id=$1 ORDER BY o.created_at DESC,o.order_number DESC LIMIT 100", [req.operator.id])).rows }));
+  route("get", "/orders", ["staff", "manager"], async (req, res) => res.json({ orders: (await pool.query("SELECT id,order_number,order_source,status,fulfilment,total_ore,currency,created_at,preparation_minutes,preparation_ends_at FROM operational_orders ORDER BY created_at DESC,order_number DESC LIMIT 100")).rows }));
+  route("get", "/my/orders", ["customer"], async (req, res) => res.json({ orders: (await pool.query("SELECT o.id,o.order_number,o.order_source,o.status,o.fulfilment,o.total_ore,o.currency,o.created_at FROM operational_orders o JOIN customer_profiles c ON c.id=o.customer_id WHERE c.account_id=$1 ORDER BY o.created_at DESC,o.order_number DESC LIMIT 100", [req.operator.id])).rows }));
   route("get", "/orders/:id", ["customer", "staff", "manager"], async (req, res) => {
     const id = uuid.parse(req.params.id);
     const order = await details(pool, id);

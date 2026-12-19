@@ -67,15 +67,19 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     const mockFirst = await request("/api/v1/my/mock-payments", { method: "POST", token: buyer, body: mockRequest });
     assert.equal(mockFirst.status, 201);
     assert.equal(mockFirst.data.order.demoOnly, true);
+    assert.equal(mockFirst.data.order.order_number, 1);
+    assert.equal(mockFirst.data.order.order_source, "restaurant");
     const mockRetry = await request("/api/v1/my/mock-payments", { method: "POST", token: buyer, body: mockRequest });
     assert.equal(mockRetry.status, 200);
     assert.equal(mockRetry.data.order.reference, mockFirst.data.order.reference);
+    assert.equal(mockRetry.data.order.order_number, mockFirst.data.order.order_number);
     assert.equal((await request("/api/v1/my/mock-orders", { token: buyer })).data.orders.length, 1);
     assert.equal((await pool.query("SELECT count(*)::integer AS count FROM operational_orders")).rows[0].count, 0);
     const staff = await login("staff@test.invalid"), driver = await login("driver@test.invalid");
     const deliveryRequest = { ...mockRequest, requestId: randomUUID(), fulfilment: "delivery", delivery: { address: "Testgatan 1, Stockholm" } };
     const deliveryCreated = await request("/api/v1/my/mock-payments", { method: "POST", token: buyer, body: deliveryRequest });
     assert.equal(deliveryCreated.status, 201);
+    assert.equal(deliveryCreated.data.order.order_number, 2);
     const testId = deliveryCreated.data.order.id;
     assert.equal((await request(`/api/v1/test/orders/${testId}/ready`, { method: "POST", token: staff, body: {} })).status, 409);
     assert.equal((await request(`/api/v1/test/orders/${testId}/accept`, { method: "POST", token: staff, body: { minutes: 20 } })).data.status, "preparing");
@@ -113,9 +117,25 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     const created = await create(input);
     assert.equal(created.status, 201);
     assert.equal(created.data.total_ore, 32000);
-    assert.equal(created.data.order_number, 1);
+    assert.equal(created.data.order_number, 3);
+    assert.equal(created.data.order_source, "restaurant");
     assert.equal(created.data.payment_status, "pending");
     assert.equal((await create(input)).status, 200);
+    const cashierOrder = await request("/api/v1/orders", { method: "POST", token: staff,
+      body: { fulfilment: "pickup", items: [{ productId: "meal", quantity: 1, optionIds: [] }] }, key: "cashier-shared-number-0001" });
+    assert.equal(cashierOrder.status, 201);
+    assert.equal(cashierOrder.data.order_number, 4);
+    assert.equal(cashierOrder.data.order_source, "kassasystem");
+    const concurrent = await Promise.all([
+      request("/api/v1/orders", { method: "POST", token: staff,
+        body: { fulfilment: "pickup", items: [{ productId: "meal", quantity: 1, optionIds: [] }] }, key: "cashier-shared-number-0002" }),
+      request("/api/v1/my/mock-payments", { method: "POST", token: buyer,
+        body: { ...mockRequest, requestId: randomUUID() } }),
+    ]);
+    assert.deepEqual(concurrent.map(result => result.status).sort(), [201, 201]);
+    assert.deepEqual(concurrent.map(result => result.data.order_number ?? result.data.order.order_number).sort((a, b) => a - b), [5, 6]);
+    const allNumbers = (await pool.query("SELECT order_number FROM operational_orders UNION ALL SELECT order_number FROM customer_mock_orders")).rows.map(row => Number(row.order_number));
+    assert.equal(new Set(allNumbers).size, allNumbers.length);
     assert.equal((await create({ ...input, items: [{ productId: "meal", quantity: 1 }] })).status, 409);
     const id = created.data.id, deliveryId = created.data.delivery.id;
     assert.equal((await request(`/api/v1/orders/${id}`, { token: other })).status, 403);
