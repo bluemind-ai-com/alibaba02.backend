@@ -45,6 +45,16 @@ const mockPaymentInput = z.object({
 }).strict().superRefine((value, ctx) => {
   if ((value.fulfilment === "delivery") !== Boolean(value.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
 });
+const savedDeliveryAddress = z.object({
+  street: z.string().trim().min(3).max(160).regex(/\d/),
+  postalCode: z.string().trim().regex(/^\d{3}\s?\d{2}$/),
+  city: z.string().trim().min(2).max(100),
+  apartment: z.string().trim().max(30),
+  floor: z.string().trim().max(30),
+  locationType: z.enum(["apartment", "house", "workplace", "other"]),
+  handoff: z.enum(["customer", "door"]),
+}).strict();
+const coordinatesInput = z.object({ latitude: z.number().finite().min(-90).max(90), longitude: z.number().finite().min(-180).max(180) }).strict();
 const cartKey = line => JSON.stringify([line.productKey, Object.entries(line.selections).filter(([, values]) => values.length).sort(([a], [b]) => a.localeCompare(b)).map(([key, values]) => [key, [...values].sort()])]);
 const orderInput = z.object({ fulfilment: z.enum(["dine_in", "pickup", "delivery"]), customerName: z.string().trim().min(1).max(100).optional(), items: z.array(item).min(1).max(50), delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40), instructions: z.string().trim().max(500).default("") }).strict().optional() }).strict().superRefine((x, ctx) => {
   if ((x.fulfilment === "delivery") !== Boolean(x.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
@@ -63,9 +73,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -92,7 +102,7 @@ async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
 }
 
-export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false } = {}) {
+export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false, geoapifyKey = "", reverseGeocode = fetch } = {}) {
   const app = express();
   const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 120 * 24 * 60 * 60 * 1000 };
   const setRefreshCookie = (res, token) => res.cookie(refreshCookie, token, cookieOptions);
@@ -111,7 +121,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.set("Cache-Control", "no-store");
     const origin = req.get("origin");
     if (origin && !origins.includes(origin)) return res.status(403).json({ error: "Origin not allowed" });
-    if (origin) { res.set("Access-Control-Allow-Origin", origin); res.set("Vary", "Origin"); res.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key"); res.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS"); }
+    if (origin) { res.set("Access-Control-Allow-Origin", origin); res.set("Vary", "Origin"); res.set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key"); res.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"); }
     if (req.method === "OPTIONS") return res.sendStatus(origin ? 204 : 403);
     next();
   });
@@ -290,6 +300,43 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   route("get", "/my/profile", ["customer"], async (req, res) => {
     const profile = await one(pool, "SELECT a.email,c.display_name,c.phone,(c.avatar_image IS NOT NULL) AS has_avatar,c.google_picture_url FROM customer_profiles c JOIN operational_accounts a ON a.id=c.account_id WHERE a.id=$1", [req.operator.id]);
     res.json({ profile: required(profile, "Profile not found") });
+  });
+  route("get", "/my/delivery-address", ["customer"], async (req, res) => {
+    const row = await one(pool, "SELECT street,postal_code AS \"postalCode\",city,apartment,floor,location_type AS \"locationType\",handoff FROM customer_delivery_addresses WHERE account_id=$1", [req.operator.id]);
+    res.json({ address: row ?? null });
+  });
+  route("put", "/my/delivery-address", ["customer"], async (req, res) => {
+    if (!trustedMutation(req)) throw deny(403, "Forbidden");
+    const input = savedDeliveryAddress.parse(req.body);
+    const row = await one(pool, `INSERT INTO customer_delivery_addresses(account_id,street,postal_code,city,apartment,floor,location_type,handoff)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(account_id) DO UPDATE SET street=excluded.street,postal_code=excluded.postal_code,
+      city=excluded.city,apartment=excluded.apartment,floor=excluded.floor,location_type=excluded.location_type,handoff=excluded.handoff,updated_at=now()
+      RETURNING street,postal_code AS "postalCode",city,apartment,floor,location_type AS "locationType",handoff`,
+      [req.operator.id, input.street, input.postalCode, input.city, input.apartment, input.floor, input.locationType, input.handoff]);
+    res.json({ address: row });
+  });
+  route("delete", "/my/delivery-address", ["customer"], async (req, res) => {
+    if (!origins.includes(req.get("origin"))) throw deny(403, "Forbidden");
+    await pool.query("DELETE FROM customer_delivery_addresses WHERE account_id=$1", [req.operator.id]);
+    res.sendStatus(204);
+  });
+  app.use("/api/v1/my/reverse-geocode", rateLimit({ windowMs: 60_000, limit: 6, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("get", "/my/reverse-geocode/config", ["customer"], async (req, res) => res.json({ enabled: Boolean(geoapifyKey) }));
+  route("post", "/my/reverse-geocode", ["customer"], async (req, res) => {
+    if (!trustedMutation(req)) throw deny(403, "Forbidden");
+    const coordinates = coordinatesInput.parse(req.body);
+    if (!geoapifyKey) throw deny(503, "Address lookup unavailable");
+    const url = new URL("https://api.geoapify.com/v1/geocode/reverse");
+    url.search = new URLSearchParams({ lat: String(coordinates.latitude), lon: String(coordinates.longitude), format: "json", lang: "sv", apiKey: geoapifyKey }).toString();
+    const response = await reverseGeocode(url, { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw deny(502, "Address lookup unavailable");
+    const properties = (await response.json())?.results?.[0];
+    const city = properties?.city || properties?.town || properties?.village || properties?.municipality;
+    if (properties?.country_code?.toLowerCase() !== "se" || !properties.street || !properties.housenumber || !properties.postcode || !city) throw deny(404, "Address not found");
+    const address = savedDeliveryAddress.safeParse({ street: `${properties.street} ${properties.housenumber}`, postalCode: properties.postcode,
+      city, apartment: "", floor: "", locationType: "apartment", handoff: "customer" });
+    if (!address.success) throw deny(404, "Address not found");
+    res.json({ street: address.data.street, postalCode: address.data.postalCode, city: address.data.city });
   });
   route("get", "/my/cart", ["customer"], async (req, res) => {
     const row = await one(pool, "SELECT lines,version FROM customer_carts WHERE account_id=$1", [req.operator.id]);
@@ -675,7 +722,7 @@ export async function startPostgresServer() {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
   const mockPaymentEmails = (process.env.MOCK_PAYMENT_TEST_EMAILS ?? "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
-  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true" });
+  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true", geoapifyKey: process.env.GEOAPIFY_API_KEY ?? "" });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
   return { app, pool, server };
