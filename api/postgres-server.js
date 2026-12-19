@@ -21,6 +21,15 @@ const dummyHash = "$2b$12$4Gwnp9E5VfI3wZpETdZN7ePz1r0dVX/cfyTbTmzN8KkLKup3ou1Ey"
 const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) }).strict();
 const registration = credentials.extend({ displayName: z.string().trim().min(1).max(100) });
 const item = z.object({ productId: z.string().regex(/^[\w-]{1,80}$/), quantity: z.number().int().min(1).max(99), optionIds: z.array(z.string().regex(/^[\w-]{1,80}$/)).max(20).default([]) }).strict();
+const cartLine = z.object({ productKey: z.string().regex(/^[\w:-]{1,100}$/), quantity: z.number().int().min(1).max(20), selections: z.record(z.string().regex(/^[\w-]{1,80}$/), z.array(z.string().regex(/^[\w-]{1,100}$/)).max(20)).refine(x => Object.keys(x).length <= 20) }).strict();
+const cartMutation = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("add"), requestId: z.uuid(), line: cartLine }).strict(),
+  z.object({ type: z.literal("replace"), requestId: z.uuid(), key: z.string().max(2000), line: cartLine }).strict(),
+  z.object({ type: z.literal("setQuantity"), requestId: z.uuid(), key: z.string().max(2000), quantity: z.number().int().min(1).max(20) }).strict(),
+  z.object({ type: z.literal("remove"), requestId: z.uuid(), key: z.string().max(2000) }).strict(),
+  z.object({ type: z.literal("clear"), requestId: z.uuid() }).strict(),
+]);
+const cartKey = line => JSON.stringify([line.productKey, Object.entries(line.selections).filter(([, values]) => values.length).sort(([a], [b]) => a.localeCompare(b)).map(([key, values]) => [key, [...values].sort()])]);
 const orderInput = z.object({ fulfilment: z.enum(["dine_in", "pickup", "delivery"]), customerName: z.string().trim().min(1).max(100).optional(), items: z.array(item).min(1).max(50), delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40), instructions: z.string().trim().max(500).default("") }).strict().optional() }).strict().superRefine((x, ctx) => {
   if ((x.fulfilment === "delivery") !== Boolean(x.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
 });
@@ -38,9 +47,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -258,6 +267,49 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   route("get", "/my/profile", ["customer"], async (req, res) => {
     const profile = await one(pool, "SELECT a.email,c.display_name,c.phone,(c.avatar_image IS NOT NULL) AS has_avatar,c.google_picture_url FROM customer_profiles c JOIN operational_accounts a ON a.id=c.account_id WHERE a.id=$1", [req.operator.id]);
     res.json({ profile: required(profile, "Profile not found") });
+  });
+  route("get", "/my/cart", ["customer"], async (req, res) => {
+    const row = await one(pool, "SELECT lines,version FROM customer_carts WHERE account_id=$1", [req.operator.id]);
+    res.json(row ?? { lines: [], version: 0 });
+  });
+  route("post", "/my/cart/mutations", ["customer"], async (req, res) => {
+    if (!trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");
+    const input = cartMutation.parse(req.body);
+    const result = await transaction(pool, async db => {
+      await db.query("INSERT INTO customer_carts(account_id) VALUES($1) ON CONFLICT DO NOTHING", [req.operator.id]);
+      const current = await one(db, "SELECT lines,version FROM customer_carts WHERE account_id=$1 FOR UPDATE", [req.operator.id]);
+      const duplicate = await one(db, "SELECT 1 FROM customer_cart_mutations WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
+      if (duplicate) return current;
+      let lines = z.array(cartLine).max(100).parse(current.lines);
+      const index = "key" in input ? lines.findIndex(line => cartKey(line) === input.key) : -1;
+      if (input.type === "add") {
+        const existing = lines.findIndex(line => cartKey(line) === cartKey(input.line));
+        if (existing >= 0) {
+          const quantity = lines[existing].quantity + input.line.quantity;
+          if (quantity > 20) throw deny(409, "Cart quantity exceeds limit");
+          lines[existing] = { ...lines[existing], quantity };
+        } else lines = [...lines, input.line];
+      } else if (input.type === "replace") {
+        if (index < 0) throw deny(409, "Cart changed on another device");
+        lines = lines.filter((_, position) => position !== index);
+        const existing = lines.findIndex(line => cartKey(line) === cartKey(input.line));
+        if (existing >= 0) {
+          const quantity = lines[existing].quantity + input.line.quantity;
+          if (quantity > 20) throw deny(409, "Cart quantity exceeds limit");
+          lines[existing] = { ...lines[existing], quantity };
+        } else lines.push(input.line);
+      } else if (input.type === "setQuantity") {
+        if (index < 0) throw deny(409, "Cart changed on another device");
+        lines[index] = { ...lines[index], quantity: input.quantity };
+      } else if (input.type === "remove") {
+        lines = lines.filter(line => cartKey(line) !== input.key);
+      } else lines = [];
+      if (lines.length > 100) throw deny(409, "Cart line limit reached");
+      const updated = await one(db, "UPDATE customer_carts SET lines=$2::jsonb,version=version+1,updated_at=now() WHERE account_id=$1 RETURNING lines,version", [req.operator.id, JSON.stringify(lines)]);
+      await db.query("INSERT INTO customer_cart_mutations(account_id,request_id) VALUES($1,$2)", [req.operator.id, input.requestId]);
+      return updated;
+    });
+    res.json(result);
   });
   route("post", "/my/profile", ["customer"], async (req, res) => {
     const input = z.object({ displayName: z.string().trim().min(1).max(100), phone: z.union([z.string().trim().regex(/^[+0-9 ()-]{6,30}$/), z.literal("")]) }).strict().parse(req.body);

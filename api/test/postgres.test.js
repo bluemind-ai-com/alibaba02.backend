@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { createPostgresApp, migrate } from "../postgres-server.js";
 
@@ -59,6 +59,20 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     };
     const buyer = await login("buyer@test.invalid"), other = await login("other@test.invalid");
     const staff = await login("staff@test.invalid"), driver = await login("driver@test.invalid");
+    const cartPath = "/api/v1/my/cart";
+    const cartLine = { productKey: "demo:grill:meal", quantity: 2, selections: { extras: ["hot"] } };
+    const addCart = { type: "add", requestId: randomUUID(), line: cartLine };
+    assert.equal((await request(cartPath)).status, 401);
+    assert.equal((await request(cartPath, { token: staff })).status, 403);
+    assert.deepEqual((await request(cartPath, { token: buyer })).data.lines, []);
+    assert.equal((await request(`${cartPath}/mutations`, { method: "POST", token: buyer, body: addCart, origin: "https://unapproved.invalid" })).status, 403);
+    assert.equal((await request(`${cartPath}/mutations`, { method: "POST", token: buyer, body: addCart })).data.lines[0].quantity, 2);
+    assert.equal((await request(`${cartPath}/mutations`, { method: "POST", token: buyer, body: addCart })).data.lines[0].quantity, 2);
+    assert.deepEqual((await request(cartPath, { token: other })).data.lines, []);
+    const cartKey = JSON.stringify([cartLine.productKey, [["extras", ["hot"]]]]);
+    const changed = await request(`${cartPath}/mutations`, { method: "POST", token: buyer, body: { type: "setQuantity", requestId: randomUUID(), key: cartKey, quantity: 3 } });
+    assert.equal(changed.data.lines[0].quantity, 3);
+    assert.equal((await request(cartPath, { token: buyer })).data.lines[0].quantity, 3);
     assert.equal((await request("/api/health")).status, 200);
     assert.equal((await request("/api/v1/orders")).status, 401);
     assert.equal((await request("/api/v1/orders", { token: driver })).status, 403);
