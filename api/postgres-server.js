@@ -29,6 +29,19 @@ const cartMutation = z.discriminatedUnion("type", [
   z.object({ type: z.literal("remove"), requestId: z.uuid(), key: z.string().max(2000) }).strict(),
   z.object({ type: z.literal("clear"), requestId: z.uuid() }).strict(),
 ]);
+const mockPaymentInput = z.object({
+  requestId: z.uuid(),
+  method: z.enum(["swish", "apple", "google", "visa", "mastercard"]),
+  fulfilment: z.enum(["dine_in", "pickup"]),
+  lines: z.array(z.object({
+    productKey: z.string().regex(/^[\w:-]{1,100}$/),
+    name: z.string().trim().min(1).max(160),
+    quantity: z.number().int().min(1).max(20),
+    unitPriceOre: z.number().int().min(0).max(1_000_000),
+    options: z.array(z.string().max(160)).max(30),
+    selections: z.record(z.string(), z.array(z.string())).refine(x => Object.keys(x).length <= 20),
+  }).strict()).min(1).max(50),
+}).strict();
 const cartKey = line => JSON.stringify([line.productKey, Object.entries(line.selections).filter(([, values]) => values.length).sort(([a], [b]) => a.localeCompare(b)).map(([key, values]) => [key, [...values].sort()])]);
 const orderInput = z.object({ fulfilment: z.enum(["dine_in", "pickup", "delivery"]), customerName: z.string().trim().min(1).max(100).optional(), items: z.array(item).min(1).max(50), delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40), instructions: z.string().trim().max(500).default("") }).strict().optional() }).strict().superRefine((x, ctx) => {
   if ((x.fulfilment === "delivery") !== Boolean(x.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
@@ -47,9 +60,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -70,13 +83,14 @@ async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
 }
 
-export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "" } = {}) {
+export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [] } = {}) {
   const app = express();
   const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 120 * 24 * 60 * 60 * 1000 };
   const setRefreshCookie = (res, token) => res.cookie(refreshCookie, token, cookieOptions);
   const clearRefreshCookie = res => res.clearCookie(refreshCookie, { httpOnly: true, secure: true, sameSite: "lax", path: "/" });
   const readRefreshCookie = req => req.get("cookie")?.split(";").map(x => x.trim()).find(x => x.startsWith(`${refreshCookie}=`))?.slice(refreshCookie.length + 1);
   const trustedMutation = req => origins.includes(req.get("origin")) && req.is("application/json");
+  const mockAllowed = req => mockPaymentEmails.includes(req.operator.email.toLowerCase());
   const googleClient = googleClientId ? new OAuth2Client(googleClientId) : null;
   const avatarUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1 } }).single("image");
   const failedLogins = new Map();
@@ -271,6 +285,29 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   route("get", "/my/cart", ["customer"], async (req, res) => {
     const row = await one(pool, "SELECT lines,version FROM customer_carts WHERE account_id=$1", [req.operator.id]);
     res.json(row ?? { lines: [], version: 0 });
+  });
+  route("get", "/my/mock-payments/access", ["customer"], async (req, res) => {
+    res.json({ enabled: mockAllowed(req) });
+  });
+  route("get", "/my/mock-orders", ["customer"], async (req, res) => {
+    if (!mockAllowed(req)) throw deny(403, "Forbidden");
+    const orders = (await pool.query("SELECT reference,payment_method,fulfilment,lines,total_ore,created_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
+    res.json({ orders: orders.map(order => ({ ...order, demoOnly: true })) });
+  });
+  route("post", "/my/mock-payments", ["customer"], async (req, res) => {
+    if (!mockAllowed(req)) throw deny(403, "Forbidden");
+    if (!trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");
+    const input = mockPaymentInput.parse(req.body);
+    const total = input.lines.reduce((sum, line) => sum + line.quantity * line.unitPriceOre, 0);
+    if (!Number.isSafeInteger(total) || total < 1 || total > 10_000_000) throw deny(400, "Invalid demo total");
+    const id = randomUUID();
+    const reference = `DEMO-${id}`;
+    const created = await one(pool, `INSERT INTO customer_mock_orders(id,account_id,request_id,reference,payment_method,fulfilment,lines,total_ore)
+      VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) ON CONFLICT (account_id,request_id) DO NOTHING
+      RETURNING reference,payment_method,fulfilment,lines,total_ore,created_at`,
+      [id, req.operator.id, input.requestId, reference, input.method, input.fulfilment, JSON.stringify(input.lines), total]);
+    const order = created ?? await one(pool, "SELECT reference,payment_method,fulfilment,lines,total_ore,created_at FROM customer_mock_orders WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
+    res.status(created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: "mock_succeeded" } });
   });
   route("post", "/my/cart/mutations", ["customer"], async (req, res) => {
     if (!trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");
@@ -548,7 +585,8 @@ export async function startPostgresServer() {
   if (production && (!process.env.BOOTSTRAP_TOKEN || process.env.BOOTSTRAP_TOKEN.length < 32)) throw new Error("BOOTSTRAP_TOKEN must be configured");
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
-  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "" });
+  const mockPaymentEmails = (process.env.MOCK_PAYMENT_TEST_EMAILS ?? "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
+  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
   return { app, pool, server };
