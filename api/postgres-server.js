@@ -15,6 +15,8 @@ import { fileURLToPath } from "node:url";
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
 const loginFailure = "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.";
+const refreshCookie = "__Host-alibaba_refresh";
+const customerAccessSeconds = 900;
 const dummyHash = "$2b$12$4Gwnp9E5VfI3wZpETdZN7ePz1r0dVX/cfyTbTmzN8KkLKup3ou1Ey";
 const credentials = z.object({ email: z.email().max(160).transform(x => x.toLowerCase()), password: z.string().min(12).max(128) }).strict();
 const registration = credentials.extend({ displayName: z.string().trim().min(1).max(100) });
@@ -36,9 +38,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6]) {
+    for (const version of [1, 2, 4, 5, 6, 7]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -61,6 +63,11 @@ async function event(db, id, status, actor) {
 
 export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "" } = {}) {
   const app = express();
+  const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 120 * 24 * 60 * 60 * 1000 };
+  const setRefreshCookie = (res, token) => res.cookie(refreshCookie, token, cookieOptions);
+  const clearRefreshCookie = res => res.clearCookie(refreshCookie, { httpOnly: true, secure: true, sameSite: "lax", path: "/" });
+  const readRefreshCookie = req => req.get("cookie")?.split(";").map(x => x.trim()).find(x => x.startsWith(`${refreshCookie}=`))?.slice(refreshCookie.length + 1);
+  const trustedMutation = req => origins.includes(req.get("origin")) && req.is("application/json");
   const googleClient = googleClientId ? new OAuth2Client(googleClientId) : null;
   const avatarUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1 } }).single("image");
   const failedLogins = new Map();
@@ -152,11 +159,13 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
         await db.query("UPDATE customer_profiles SET google_picture_url=$2 WHERE account_id=$1", [account.id, payload.picture.slice(0, 500)]);
       }
       const token = randomBytes(32).toString("hex");
-      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
+      const refresh = randomBytes(32).toString("hex");
+      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at,refresh_hash,refresh_expires_at) VALUES($1,$2,now()+interval '15 minutes',$3,now()+interval '120 days')", [sha(token), account.id, sha(refresh)]);
       await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'login_google')", [account.id]);
-      return { account, token };
+      return { account, token, refresh };
     });
-    res.json({ token: result.token, expiresInSeconds: 28800, user: { id: result.account.id, email: result.account.email, role: result.account.role } });
+    setRefreshCookie(res, result.refresh);
+    res.json({ token: result.token, expiresInSeconds: customerAccessSeconds, user: { id: result.account.id, email: result.account.email, role: result.account.role } });
   });
   route("post", "/auth/register", null, async (req, res) => {
     const input = registration.parse(req.body);
@@ -165,11 +174,13 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       const account = await one(db, "INSERT INTO operational_accounts(email,password_hash,role) VALUES($1,$2,'customer') RETURNING id,email,role", [input.email, passwordHash]);
       await db.query("INSERT INTO customer_profiles(account_id,display_name) VALUES($1,$2)", [account.id, input.displayName]);
       const token = randomBytes(32).toString("hex");
-      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
+      const refresh = randomBytes(32).toString("hex");
+      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at,refresh_hash,refresh_expires_at) VALUES($1,$2,now()+interval '15 minutes',$3,now()+interval '120 days')", [sha(token), account.id, sha(refresh)]);
       await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'register_customer')", [account.id]);
-      return { account, token };
+      return { account, token, refresh };
     });
-    res.status(201).json({ token: result.token, expiresInSeconds: 28800, user: result.account });
+    setRefreshCookie(res, result.refresh);
+    res.status(201).json({ token: result.token, expiresInSeconds: customerAccessSeconds, user: result.account });
   });
   route("post", "/auth/login", null, async (req, res) => {
     const started = Date.now();
@@ -194,12 +205,54 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     }
     failedLogins.delete(attemptKey);
     const token = randomBytes(32).toString("hex");
+    const refresh = account.role === "customer" ? randomBytes(32).toString("hex") : null;
     await transaction(pool, async db => {
-      await db.query("DELETE FROM operational_sessions WHERE expires_at<=now()");
-      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at) VALUES($1,$2,now()+interval '8 hours')", [sha(token), account.id]);
+      await db.query("DELETE FROM operational_sessions WHERE COALESCE(refresh_expires_at,expires_at)<=now()");
+      await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at,refresh_hash,refresh_expires_at) VALUES($1,$2,now()+($3::integer * interval '1 second'),$4,CASE WHEN $4::text IS NULL THEN NULL ELSE now()+interval '120 days' END)", [sha(token), account.id, refresh ? customerAccessSeconds : 28800, refresh ? sha(refresh) : null]);
       await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'login')", [account.id]);
     });
-    res.json({ token, expiresInSeconds: 28800, user: { id: account.id, email: account.email, role: account.role } });
+    if (refresh) setRefreshCookie(res, refresh);
+    res.json({ token, expiresInSeconds: refresh ? customerAccessSeconds : 28800, user: { id: account.id, email: account.email, role: account.role } });
+  });
+  app.use("/api/v1/auth/refresh", rateLimit({ windowMs: 900_000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/auth/refresh", null, async (req, res) => {
+    if (!trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");
+    if (req.body && (typeof req.body !== "object" || Array.isArray(req.body) || Object.keys(req.body).length)) throw deny(400, "Invalid request");
+    const refresh = readRefreshCookie(req);
+    const legacyToken = !refresh ? req.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1] : null;
+    if ((!refresh || !/^[a-f0-9]{64}$/.test(refresh)) && !legacyToken) throw deny(401, "Refresh required");
+    const result = await transaction(pool, async db => {
+      if (legacyToken) {
+        const session = await one(db, `SELECT s.id,s.account_id,a.email,a.role FROM operational_sessions s JOIN operational_accounts a ON a.id=s.account_id
+          WHERE s.token_hash=$1 AND s.expires_at>now() AND s.refresh_hash IS NULL AND a.role='customer' AND a.active=true FOR UPDATE OF s`, [sha(legacyToken)]);
+        if (!session) return "invalid";
+        const token = randomBytes(32).toString("hex");
+        const nextRefresh = randomBytes(32).toString("hex");
+        await db.query(`UPDATE operational_sessions SET token_hash=$2,expires_at=now()+interval '15 minutes',
+          refresh_hash=$3,refresh_expires_at=now()+interval '120 days' WHERE id=$1`, [session.id, sha(token), sha(nextRefresh)]);
+        return { token, refresh: nextRefresh, user: { id: session.account_id, email: session.email, role: session.role } };
+      }
+      const session = await one(db, `SELECT s.id,s.account_id,s.refresh_hash,s.previous_refresh_hash,s.previous_refresh_at,s.refresh_expires_at,a.email,a.role,a.active
+        FROM operational_sessions s JOIN operational_accounts a ON a.id=s.account_id
+        WHERE (s.refresh_hash=$1 OR s.previous_refresh_hash=$1) AND a.role='customer' FOR UPDATE OF s`, [sha(refresh)]);
+      if (!session) return "invalid";
+      if (session.previous_refresh_hash === sha(refresh)) {
+        if (Date.now() - new Date(session.previous_refresh_at).getTime() <= 10_000) return "stale";
+        await db.query("DELETE FROM operational_sessions WHERE id=$1", [session.id]);
+        return "replay";
+      }
+      if (!session.active || new Date(session.refresh_expires_at) <= new Date()) return "invalid";
+      const token = randomBytes(32).toString("hex");
+      const nextRefresh = randomBytes(32).toString("hex");
+      await db.query(`UPDATE operational_sessions SET token_hash=$2,expires_at=now()+interval '15 minutes',
+        previous_refresh_hash=refresh_hash,previous_refresh_at=now(),refresh_hash=$3,refresh_expires_at=now()+interval '120 days' WHERE id=$1`,
+        [session.id, sha(token), sha(nextRefresh)]);
+      return { token, refresh: nextRefresh, user: { id: session.account_id, email: session.email, role: session.role } };
+    });
+    if (result === "stale") throw deny(409, "Refresh already rotated; retry with the latest cookie");
+    if (result === "replay" || result === "invalid") { clearRefreshCookie(res); throw deny(401, "Refresh required"); }
+    setRefreshCookie(res, result.refresh);
+    res.json({ token: result.token, expiresInSeconds: customerAccessSeconds, user: result.user });
   });
   route("get", "/auth/me", ["customer", "staff", "driver", "manager"], async (req, res) => res.json({ user: req.operator }));
   route("get", "/my/profile", ["customer"], async (req, res) => {
@@ -249,7 +302,9 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.status(201).json({ complaint });
   });
   route("post", "/auth/logout", ["customer", "staff", "driver", "manager"], async (req, res) => {
+    if (req.operator.role === "customer" && !trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");
     await pool.query("DELETE FROM operational_sessions WHERE token_hash=$1", [req.tokenHash]);
+    if (req.operator.role === "customer") clearRefreshCookie(res);
     res.json({ success: true });
   });
   route("post", "/accounts", ["manager"], async (req, res) => {
@@ -433,8 +488,11 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
 export async function startPostgresServer() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
   const production = process.env.NODE_ENV === "production";
-  const origins = (process.env.WEB_ORIGIN ?? "").split(",").map(x => x.trim()).filter(Boolean);
-  if (production && (!origins.length || origins.some(x => !/^https:\/\/[^/]+$/.test(x)))) throw new Error("WEB_ORIGIN must contain exact HTTPS origins");
+  const origins = [...new Set([process.env.WEB_ORIGIN, process.env.CUSTOMER_ORIGIN].filter(Boolean).flatMap(x => x.split(",")).map(x => x.trim()).filter(Boolean))];
+  if (production && (!origins.length || origins.some(x => {
+    try { const url = new URL(x); return url.protocol !== "https:" || url.origin !== x; }
+    catch { return true; }
+  }))) throw new Error("WEB_ORIGIN and CUSTOMER_ORIGIN must contain exact HTTPS origins");
   if (production && (!process.env.BOOTSTRAP_TOKEN || process.env.BOOTSTRAP_TOKEN.length < 32)) throw new Error("BOOTSTRAP_TOKEN must be configured");
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
