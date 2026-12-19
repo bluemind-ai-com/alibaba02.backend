@@ -92,14 +92,14 @@ async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
 }
 
-export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [] } = {}) {
+export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false } = {}) {
   const app = express();
   const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 120 * 24 * 60 * 60 * 1000 };
   const setRefreshCookie = (res, token) => res.cookie(refreshCookie, token, cookieOptions);
   const clearRefreshCookie = res => res.clearCookie(refreshCookie, { httpOnly: true, secure: true, sameSite: "lax", path: "/" });
   const readRefreshCookie = req => req.get("cookie")?.split(";").map(x => x.trim()).find(x => x.startsWith(`${refreshCookie}=`))?.slice(refreshCookie.length + 1);
   const trustedMutation = req => origins.includes(req.get("origin")) && req.is("application/json");
-  const mockAllowed = req => mockPaymentEmails.includes(req.operator.email.toLowerCase());
+  const mockAllowed = req => req.operator.role === "customer" ? prelaunchMockCheckout : mockPaymentEmails.includes(req.operator.email.toLowerCase());
   const googleClient = googleClientId ? new OAuth2Client(googleClientId) : null;
   const avatarUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1 } }).single("image");
   const failedLogins = new Map();
@@ -675,7 +675,7 @@ export async function startPostgresServer() {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
   const mockPaymentEmails = (process.env.MOCK_PAYMENT_TEST_EMAILS ?? "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
-  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails });
+  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true" });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
   return { app, pool, server };

@@ -42,7 +42,7 @@ test("test orders stay isolated and move once through preparation to delivery", 
     throw new Error(`Unexpected query: ${sql}`);
   };
   const pool = { query, connect: async () => ({ query, release() {} }) };
-  const app = createPostgresApp(pool, { origins: ["http://localhost:5173"], mockPaymentEmails: ["buyer@test.invalid", "staff@test.invalid", "driver@test.invalid"] });
+  const app = createPostgresApp(pool, { origins: ["http://localhost:5173"], mockPaymentEmails: ["staff@test.invalid", "driver@test.invalid"], prelaunchMockCheckout: true });
   const server = app.listen(0, "127.0.0.1");
   await new Promise(resolve => server.once("listening", resolve));
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;
@@ -52,19 +52,19 @@ test("test orders stay isolated and move once through preparation to delivery", 
   };
   try {
     assert.deepEqual((await request("/my/mock-payments/access", "a")).data, { enabled: true });
-    assert.deepEqual((await request("/my/mock-payments/access", "b")).data, { enabled: false });
+    assert.deepEqual((await request("/my/mock-payments/access", "b")).data, { enabled: true });
     const body = { requestId: randomUUID(), method: "visa", fulfilment: "delivery", delivery: { address: "Testgatan 1, Stockholm" }, lines: [{ productKey: "demo:meal", name: "Meal", quantity: 2, unitPriceOre: 10000, options: [], selections: {} }] };
-    assert.equal((await request("/my/mock-payments", "b", body)).status, 403);
+    assert.equal((await request("/my/mock-payments", "b", body)).status, 201);
     assert.equal((await request("/my/mock-payments", "a", { ...body, cvc: "000" })).status, 400);
     assert.equal((await request("/my/mock-payments", "a", { ...body, delivery: undefined })).status, 400);
     const created = await request("/my/mock-payments", "a", body);
     assert.equal(created.status, 201);
     assert.equal(created.data.order.total_ore, 20000);
     assert.equal((await request("/my/mock-payments", "a", body)).data.order.id, created.data.order.id);
-    assert.equal(saved.size, 1);
+    assert.equal(saved.size, 2);
     assert.equal((await request("/test/deliveries", "d")).data.deliveries.length, 0);
     assert.equal((await request("/test/orders", "d")).status, 403);
-    assert.equal((await request("/test/orders", "c")).data.orders.length, 1);
+    assert.equal((await request("/test/orders", "c")).data.orders.length, 2);
     const id = created.data.order.id;
     assert.equal((await request(`/test/orders/${id}/ready`, "c", {})).status, 409);
     assert.equal((await request(`/test/orders/${id}/accept`, "c", { minutes: 25 })).data.status, "preparing");
@@ -76,6 +76,6 @@ test("test orders stay isolated and move once through preparation to delivery", 
     for (const status of ["picked", "en_route", "delivered"]) assert.equal((await request(`/test/deliveries/${id}/status`, "d", { status })).data.order.status, status);
     assert.equal((await request(`/test/deliveries/${id}/status`, "d", { status: "delivered" })).status, 409);
     assert.equal((await request("/my/mock-orders", "a")).data.orders.length, 1);
-    assert.equal((await request("/my/mock-orders", "b")).status, 403);
+    assert.equal((await request("/my/mock-orders", "b")).data.orders.length, 1);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
