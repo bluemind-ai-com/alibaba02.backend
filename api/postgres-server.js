@@ -63,9 +63,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -82,7 +82,7 @@ async function details(db, orderId) {
   return { ...order, items, delivery, events };
 }
 async function mockDetails(db, id) {
-  return one(db, `SELECT m.id,m.reference,m.payment_method,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
+  return one(db, `SELECT m.id,m.reference,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
     m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,c.display_name AS customer_name,a.email AS customer_email
     FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id
     LEFT JOIN customer_profiles c ON c.account_id=a.id WHERE m.id=$1`, [id]);
@@ -300,7 +300,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/my/mock-orders", ["customer"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const orders = (await pool.query("SELECT id,reference,payment_method,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at,picked_at,en_route_at,delivered_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
+    const orders = (await pool.query("SELECT id,reference,payment_method,mock_payment_status,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at,picked_at,en_route_at,delivered_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
     res.json({ orders: orders.map(order => ({ ...order, demoOnly: true })) });
   });
   route("get", "/my/mock-order-events", ["customer"], async (req, res) => {
@@ -327,15 +327,15 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       return { created: Boolean(created), order: await mockDetails(db, row.id) };
     });
     const order = result.order;
-    res.status(result.created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: "mock_succeeded" } });
+    res.status(result.created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: `mock_${order.mock_payment_status}` } });
   });
   route("get", "/test/orders", ["staff", "manager"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const orders = (await pool.query(`SELECT m.id,m.reference,m.payment_method,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
+    const orders = (await pool.query(`SELECT m.id,m.reference,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
       m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,c.display_name AS customer_name,a.email AS customer_email
       FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
       ORDER BY m.created_at DESC LIMIT 100`)).rows;
-    res.json({ orders: orders.map(order => ({ ...order, demoOnly: true, paymentStatus: "mock_succeeded" })) });
+    res.json({ orders: orders.map(order => ({ ...order, demoOnly: true, paymentStatus: `mock_${order.mock_payment_status}` })) });
   });
   async function mockTransition(req, expected, target, minutes) {
     if (!mockAllowed(req) || !trustedMutation(req)) throw deny(403, "Forbidden");
