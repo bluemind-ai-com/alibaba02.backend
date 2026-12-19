@@ -63,9 +63,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -83,7 +83,7 @@ async function details(db, orderId) {
 }
 async function mockDetails(db, id) {
   return one(db, `SELECT m.id,m.reference,m.payment_method,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
-    m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,c.display_name AS customer_name,a.email AS customer_email
+    m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,c.display_name AS customer_name,a.email AS customer_email
     FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id
     LEFT JOIN customer_profiles c ON c.account_id=a.id WHERE m.id=$1`, [id]);
 }
@@ -300,8 +300,15 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/my/mock-orders", ["customer"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const orders = (await pool.query("SELECT id,reference,payment_method,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
+    const orders = (await pool.query("SELECT id,reference,payment_method,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at,picked_at,en_route_at,delivered_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
     res.json({ orders: orders.map(order => ({ ...order, demoOnly: true })) });
+  });
+  route("get", "/my/mock-order-events", ["customer"], async (req, res) => {
+    if (!mockAllowed(req)) throw deny(403, "Forbidden");
+    const events = (await pool.query(`SELECT e.id,e.status,e.created_at,m.reference,m.fulfilment
+      FROM customer_mock_order_events e JOIN customer_mock_orders m ON m.id=e.order_id
+      WHERE m.account_id=$1 AND e.status<>'new' ORDER BY e.created_at DESC LIMIT 100`, [req.operator.id])).rows;
+    res.json({ events });
   });
   route("post", "/my/mock-payments", ["customer"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
@@ -337,7 +344,12 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       const order = required(await one(db, "SELECT id,status FROM customer_mock_orders WHERE id=$1 FOR UPDATE", [id]));
       if (order.status !== expected) throw deny(409, "Invalid test order transition");
       if (target === "preparing") await db.query("UPDATE customer_mock_orders SET status='preparing',accepted_at=now(),preparation_minutes=$2,preparation_ends_at=now()+($2::integer * interval '1 minute') WHERE id=$1", [id, minutes]);
-      else await db.query("UPDATE customer_mock_orders SET status='ready',ready_at=now() WHERE id=$1", [id]);
+      else {
+        const fulfilment = await one(db, "SELECT fulfilment FROM customer_mock_orders WHERE id=$1", [id]);
+        const driver = fulfilment.fulfilment === "delivery" ? await one(db, "SELECT id FROM operational_accounts WHERE role='driver' AND active=true AND email=ANY($1::text[]) ORDER BY id LIMIT 1", [mockPaymentEmails]) : null;
+        if (fulfilment.fulfilment === "delivery" && !driver) throw deny(503, "No test driver available");
+        await db.query("UPDATE customer_mock_orders SET status='ready',ready_at=now(),assigned_driver_account_id=$2 WHERE id=$1", [id, driver?.id ?? null]);
+      }
       await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,$3)", [id, req.operator.id, target]);
       return { ...await mockDetails(db, id), demoOnly: true, paymentStatus: "mock_succeeded" };
     });
@@ -352,10 +364,25 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/test/deliveries", ["driver"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const deliveries = (await pool.query(`SELECT m.id,m.reference,m.delivery,m.ready_at,m.created_at,m.status,c.display_name AS customer_name
+    const deliveries = (await pool.query(`SELECT m.id,m.reference,m.delivery,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,m.created_at,m.status,c.display_name AS customer_name
       FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
-      WHERE m.fulfilment='delivery' AND m.status='ready' ORDER BY m.ready_at DESC LIMIT 100`)).rows;
+      WHERE m.assigned_driver_account_id=$1 AND m.fulfilment='delivery' AND m.status IN ('ready','picked','en_route','delivered') ORDER BY m.ready_at DESC LIMIT 100`, [req.operator.id])).rows;
     res.json({ deliveries: deliveries.map(delivery => ({ ...delivery, demoOnly: true })) });
+  });
+  route("post", "/test/deliveries/:id/status", ["driver"], async (req, res) => {
+    if (!mockAllowed(req) || !trustedMutation(req)) throw deny(403, "Forbidden");
+    const target = z.object({ status: z.enum(["picked", "en_route", "delivered"]) }).strict().parse(req.body).status;
+    const expected = { picked: "ready", en_route: "picked", delivered: "en_route" }[target];
+    const column = { picked: "picked_at", en_route: "en_route_at", delivered: "delivered_at" }[target];
+    const order = await transaction(pool, async db => {
+      const id = uuid.parse(req.params.id);
+      const current = required(await one(db, "SELECT status FROM customer_mock_orders WHERE id=$1 AND assigned_driver_account_id=$2 AND fulfilment='delivery' FOR UPDATE", [id, req.operator.id]));
+      if (current.status !== expected) throw deny(409, "Invalid test delivery transition");
+      await db.query(`UPDATE customer_mock_orders SET status=$2,${column}=now() WHERE id=$1`, [id, target]);
+      await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,$3)", [id, req.operator.id, target]);
+      return mockDetails(db, id);
+    });
+    res.json({ order: { ...order, demoOnly: true, paymentStatus: "mock_succeeded" } });
   });
   route("post", "/my/cart/mutations", ["customer"], async (req, res) => {
     if (!trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");

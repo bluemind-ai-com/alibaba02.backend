@@ -14,7 +14,7 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     pool = new Pool({ connectionString, options: `-c search_path=${schema}`, max: 4 });
     await migrate(pool);
     const bootstrapToken = randomBytes(32).toString("hex");
-    const app = createPostgresApp(pool, { origins: ["http://localhost:5173"], bootstrapToken, mockPaymentEmails: ["buyer@test.invalid"] });
+    const app = createPostgresApp(pool, { origins: ["http://localhost:5173"], bootstrapToken, mockPaymentEmails: ["buyer@test.invalid", "staff@test.invalid", "driver@test.invalid"] });
     server = app.listen(0, "127.0.0.1");
     await new Promise(resolve => server.once("listening", resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -73,6 +73,21 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     assert.equal((await request("/api/v1/my/mock-orders", { token: buyer })).data.orders.length, 1);
     assert.equal((await pool.query("SELECT count(*)::integer AS count FROM operational_orders")).rows[0].count, 0);
     const staff = await login("staff@test.invalid"), driver = await login("driver@test.invalid");
+    const deliveryRequest = { ...mockRequest, requestId: randomUUID(), fulfilment: "delivery", delivery: { address: "Testgatan 1, Stockholm" } };
+    const deliveryCreated = await request("/api/v1/my/mock-payments", { method: "POST", token: buyer, body: deliveryRequest });
+    assert.equal(deliveryCreated.status, 201);
+    const testId = deliveryCreated.data.order.id;
+    assert.equal((await request(`/api/v1/test/orders/${testId}/ready`, { method: "POST", token: staff, body: {} })).status, 409);
+    assert.equal((await request(`/api/v1/test/orders/${testId}/accept`, { method: "POST", token: staff, body: { minutes: 20 } })).data.status, "preparing");
+    assert.equal((await request(`/api/v1/test/orders/${testId}/ready`, { method: "POST", token: staff, body: {} })).data.status, "ready");
+    assert.equal((await request(`/api/v1/test/orders/${testId}/ready`, { method: "POST", token: staff, body: {} })).status, 409);
+    assert.equal((await request("/api/v1/test/deliveries", { token: driver })).data.deliveries.some(item => item.id === testId), true);
+    assert.equal((await request(`/api/v1/test/deliveries/${testId}/status`, { method: "POST", token: staff, body: { status: "picked" } })).status, 403);
+    assert.equal((await request(`/api/v1/test/deliveries/${testId}/status`, { method: "POST", token: driver, body: { status: "delivered" } })).status, 409);
+    for (const status of ["picked", "en_route", "delivered"]) {
+      assert.equal((await request(`/api/v1/test/deliveries/${testId}/status`, { method: "POST", token: driver, body: { status } })).data.order.status, status);
+    }
+    assert.equal((await request(`/api/v1/test/deliveries/${testId}/status`, { method: "POST", token: driver, body: { status: "delivered" } })).status, 409);
     const cartPath = "/api/v1/my/cart";
     const cartLine = { productKey: "demo:grill:meal", quantity: 2, selections: { extras: ["hot"] } };
     const addCart = { type: "add", requestId: randomUUID(), line: cartLine };

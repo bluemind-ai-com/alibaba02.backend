@@ -26,15 +26,18 @@ test("test orders stay isolated and move once through preparation to delivery", 
       return { rows: [{ id }] };
     }
     if (sql.includes("INSERT INTO customer_mock_order_events")) return { rows: [] };
+    if (sql.includes("FROM operational_accounts WHERE role='driver'")) return { rows: [{ id: 4 }] };
     if (sql.includes("WHERE account_id=$1 AND request_id=$2")) return { rows: byRequest.has(`${params[0]}:${params[1]}`) ? [{ id: byRequest.get(`${params[0]}:${params[1]}`) }] : [] };
     if (sql.includes("UPDATE customer_mock_orders SET status='preparing'")) {
       Object.assign(saved.get(params[0]), { status: "preparing", preparation_minutes: params[1], accepted_at: new Date().toISOString(), preparation_ends_at: new Date(Date.now() + params[1] * 60000).toISOString() });
       return { rows: [] };
     }
-    if (sql.includes("UPDATE customer_mock_orders SET status='ready'")) { Object.assign(saved.get(params[0]), { status: "ready", ready_at: new Date().toISOString() }); return { rows: [] }; }
+    if (sql.includes("UPDATE customer_mock_orders SET status='ready'")) { Object.assign(saved.get(params[0]), { status: "ready", ready_at: new Date().toISOString(), assigned_driver_account_id: params[1] }); return { rows: [] }; }
+    if (sql.includes("UPDATE customer_mock_orders SET status=$2")) { Object.assign(saved.get(params[0]), { status: params[1] }); return { rows: [] }; }
+    if (sql.includes("assigned_driver_account_id=$2")) return { rows: saved.get(params[0])?.assigned_driver_account_id === params[1] ? [saved.get(params[0])] : [] };
     if (sql.includes("FROM customer_mock_orders") && sql.includes("WHERE id=$1")) return { rows: saved.has(params[0]) ? [saved.get(params[0])] : [] };
     if (sql.includes("FROM customer_mock_orders") && sql.includes("WHERE account_id=$1")) return { rows: [...saved.values()].filter(order => order.account_id === params[0]) };
-    if (sql.includes("FROM customer_mock_orders") && sql.includes("m.fulfilment='delivery'")) return { rows: [...saved.values()].filter(order => order.fulfilment === "delivery" && order.status === "ready") };
+    if (sql.includes("FROM customer_mock_orders") && sql.includes("m.fulfilment='delivery'")) return { rows: [...saved.values()].filter(order => order.fulfilment === "delivery" && order.assigned_driver_account_id === params[0] && ["ready", "picked", "en_route", "delivered"].includes(order.status)) };
     if (sql.includes("FROM customer_mock_orders")) return { rows: [...saved.values()] };
     throw new Error(`Unexpected query: ${sql}`);
   };
@@ -68,6 +71,10 @@ test("test orders stay isolated and move once through preparation to delivery", 
     assert.equal((await request(`/test/orders/${id}/accept`, "c", { minutes: 25 })).status, 409);
     assert.equal((await request(`/test/orders/${id}/ready`, "c", {})).data.status, "ready");
     assert.equal((await request(`/test/deliveries`, "d")).data.deliveries[0].reference, created.data.order.reference);
+    assert.equal((await request(`/test/deliveries/${id}/status`, "c", { status: "picked" })).status, 403);
+    assert.equal((await request(`/test/deliveries/${id}/status`, "d", { status: "delivered" })).status, 409);
+    for (const status of ["picked", "en_route", "delivered"]) assert.equal((await request(`/test/deliveries/${id}/status`, "d", { status })).data.order.status, status);
+    assert.equal((await request(`/test/deliveries/${id}/status`, "d", { status: "delivered" })).status, 409);
     assert.equal((await request("/my/mock-orders", "a")).data.orders.length, 1);
     assert.equal((await request("/my/mock-orders", "b")).status, 403);
   } finally { await new Promise(resolve => server.close(resolve)); }
