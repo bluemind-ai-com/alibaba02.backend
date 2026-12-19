@@ -32,7 +32,8 @@ const cartMutation = z.discriminatedUnion("type", [
 const mockPaymentInput = z.object({
   requestId: z.uuid(),
   method: z.enum(["swish", "apple", "google", "visa", "mastercard"]),
-  fulfilment: z.enum(["dine_in", "pickup"]),
+  fulfilment: z.enum(["dine_in", "pickup", "delivery"]),
+  delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40).optional(), instructions: z.string().trim().max(500).optional() }).strict().optional(),
   lines: z.array(z.object({
     productKey: z.string().regex(/^[\w:-]{1,100}$/),
     name: z.string().trim().min(1).max(160),
@@ -41,7 +42,9 @@ const mockPaymentInput = z.object({
     options: z.array(z.string().max(160)).max(30),
     selections: z.record(z.string(), z.array(z.string())).refine(x => Object.keys(x).length <= 20),
   }).strict()).min(1).max(50),
-}).strict();
+}).strict().superRefine((value, ctx) => {
+  if ((value.fulfilment === "delivery") !== Boolean(value.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
+});
 const cartKey = line => JSON.stringify([line.productKey, Object.entries(line.selections).filter(([, values]) => values.length).sort(([a], [b]) => a.localeCompare(b)).map(([key, values]) => [key, [...values].sort()])]);
 const orderInput = z.object({ fulfilment: z.enum(["dine_in", "pickup", "delivery"]), customerName: z.string().trim().min(1).max(100).optional(), items: z.array(item).min(1).max(50), delivery: z.object({ address: z.string().trim().min(5).max(300), contactPhone: z.string().trim().min(5).max(40), instructions: z.string().trim().max(500).default("") }).strict().optional() }).strict().superRefine((x, ctx) => {
   if ((x.fulfilment === "delivery") !== Boolean(x.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
@@ -60,9 +63,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -77,6 +80,12 @@ async function details(db, orderId) {
   const delivery = await one(db, "SELECT id,status,address,contact_phone,instructions,driver_account_id,ready_at,delivered_at FROM operational_deliveries WHERE order_id=$1", [orderId]) ?? null;
   const events = (await db.query("SELECT status,created_at FROM operational_order_status_events WHERE order_id=$1 ORDER BY id", [orderId])).rows;
   return { ...order, items, delivery, events };
+}
+async function mockDetails(db, id) {
+  return one(db, `SELECT m.id,m.reference,m.payment_method,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
+    m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,c.display_name AS customer_name,a.email AS customer_email
+    FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id
+    LEFT JOIN customer_profiles c ON c.account_id=a.id WHERE m.id=$1`, [id]);
 }
 async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_order_status_events(order_id,status,actor_account_id) VALUES($1,$2,$3)", [id, status, actor]);
@@ -291,7 +300,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   });
   route("get", "/my/mock-orders", ["customer"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
-    const orders = (await pool.query("SELECT reference,payment_method,fulfilment,lines,total_ore,created_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
+    const orders = (await pool.query("SELECT id,reference,payment_method,fulfilment,lines,total_ore,delivery,status,created_at,accepted_at,preparation_minutes,preparation_ends_at,ready_at FROM customer_mock_orders WHERE account_id=$1 ORDER BY created_at DESC LIMIT 100", [req.operator.id])).rows;
     res.json({ orders: orders.map(order => ({ ...order, demoOnly: true })) });
   });
   route("post", "/my/mock-payments", ["customer"], async (req, res) => {
@@ -301,13 +310,52 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     const total = input.lines.reduce((sum, line) => sum + line.quantity * line.unitPriceOre, 0);
     if (!Number.isSafeInteger(total) || total < 1 || total > 10_000_000) throw deny(400, "Invalid demo total");
     const id = randomUUID();
-    const reference = `DEMO-${id}`;
-    const created = await one(pool, `INSERT INTO customer_mock_orders(id,account_id,request_id,reference,payment_method,fulfilment,lines,total_ore)
-      VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8) ON CONFLICT (account_id,request_id) DO NOTHING
-      RETURNING reference,payment_method,fulfilment,lines,total_ore,created_at`,
-      [id, req.operator.id, input.requestId, reference, input.method, input.fulfilment, JSON.stringify(input.lines), total]);
-    const order = created ?? await one(pool, "SELECT reference,payment_method,fulfilment,lines,total_ore,created_at FROM customer_mock_orders WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
-    res.status(created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: "mock_succeeded" } });
+    const reference = `DEMO-${randomBytes(6).toString("hex").toUpperCase()}`;
+    const result = await transaction(pool, async db => {
+      const created = await one(db, `INSERT INTO customer_mock_orders(id,account_id,request_id,reference,payment_method,fulfilment,lines,total_ore,delivery)
+        VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9::jsonb) ON CONFLICT (account_id,request_id) DO NOTHING RETURNING id`,
+        [id, req.operator.id, input.requestId, reference, input.method, input.fulfilment, JSON.stringify(input.lines), total, input.delivery ? JSON.stringify(input.delivery) : null]);
+      if (created) await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,'new')", [created.id, req.operator.id]);
+      const row = created ?? await one(db, "SELECT id FROM customer_mock_orders WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
+      return { created: Boolean(created), order: await mockDetails(db, row.id) };
+    });
+    const order = result.order;
+    res.status(result.created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: "mock_succeeded" } });
+  });
+  route("get", "/test/orders", ["staff", "manager"], async (req, res) => {
+    if (!mockAllowed(req)) throw deny(403, "Forbidden");
+    const orders = (await pool.query(`SELECT m.id,m.reference,m.payment_method,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
+      m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,c.display_name AS customer_name,a.email AS customer_email
+      FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
+      ORDER BY m.created_at DESC LIMIT 100`)).rows;
+    res.json({ orders: orders.map(order => ({ ...order, demoOnly: true, paymentStatus: "mock_succeeded" })) });
+  });
+  async function mockTransition(req, expected, target, minutes) {
+    if (!mockAllowed(req) || !trustedMutation(req)) throw deny(403, "Forbidden");
+    return transaction(pool, async db => {
+      const id = uuid.parse(req.params.id);
+      const order = required(await one(db, "SELECT id,status FROM customer_mock_orders WHERE id=$1 FOR UPDATE", [id]));
+      if (order.status !== expected) throw deny(409, "Invalid test order transition");
+      if (target === "preparing") await db.query("UPDATE customer_mock_orders SET status='preparing',accepted_at=now(),preparation_minutes=$2,preparation_ends_at=now()+($2::integer * interval '1 minute') WHERE id=$1", [id, minutes]);
+      else await db.query("UPDATE customer_mock_orders SET status='ready',ready_at=now() WHERE id=$1", [id]);
+      await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,$3)", [id, req.operator.id, target]);
+      return { ...await mockDetails(db, id), demoOnly: true, paymentStatus: "mock_succeeded" };
+    });
+  }
+  route("post", "/test/orders/:id/accept", ["staff", "manager"], async (req, res) => {
+    const minutes = z.object({ minutes: z.number().int().min(1).max(1440) }).strict().parse(req.body).minutes;
+    res.json(await mockTransition(req, "new", "preparing", minutes));
+  });
+  route("post", "/test/orders/:id/ready", ["staff", "manager"], async (req, res) => {
+    z.object({}).strict().parse(req.body);
+    res.json(await mockTransition(req, "preparing", "ready"));
+  });
+  route("get", "/test/deliveries", ["driver"], async (req, res) => {
+    if (!mockAllowed(req)) throw deny(403, "Forbidden");
+    const deliveries = (await pool.query(`SELECT m.id,m.reference,m.delivery,m.ready_at,m.created_at,m.status,c.display_name AS customer_name
+      FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
+      WHERE m.fulfilment='delivery' AND m.status='ready' ORDER BY m.ready_at DESC LIMIT 100`)).rows;
+    res.json({ deliveries: deliveries.map(delivery => ({ ...delivery, demoOnly: true })) });
   });
   route("post", "/my/cart/mutations", ["customer"], async (req, res) => {
     if (!trustedMutation(req)) throw deny(403, "Trusted origin and JSON content type required");
@@ -408,6 +456,20 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.status(201).json({ user: account });
   });
   app.use("/api/v1/accounts/:id/password", rateLimit({ windowMs: 900_000, limit: 6, standardHeaders: "draft-8", legacyHeaders: false }));
+  app.use("/api/v1/accounts/rotate-test-customer", rateLimit({ windowMs: 900_000, limit: 6, standardHeaders: "draft-8", legacyHeaders: false }));
+  route("post", "/accounts/rotate-test-customer", ["manager"], async (req, res) => {
+    const input = z.object({ currentPassword: z.string().min(1), password: z.string().min(20).max(128) }).strict().parse(req.body);
+    await transaction(pool, async db => {
+      const manager = await one(db, "SELECT password_hash FROM operational_accounts WHERE id=$1 AND role='manager' AND active=true FOR UPDATE", [req.operator.id]);
+      if (!manager || !(await bcrypt.compare(input.currentPassword, manager.password_hash))) throw deny(403, "Forbidden");
+      const account = await one(db, "SELECT id FROM operational_accounts WHERE email=$1 AND role='customer' AND active=true FOR UPDATE", ["test.customer@alibaba.invalid"]);
+      if (!account) throw deny(404, "Account not found");
+      await db.query("UPDATE operational_accounts SET password_hash=$1 WHERE id=$2", [await bcrypt.hash(input.password, 12), account.id]);
+      await db.query("DELETE FROM operational_sessions WHERE account_id=$1", [account.id]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'rotate_password','account',$2)", [req.operator.id, String(account.id)]);
+    });
+    res.json({ success: true });
+  });
   route("post", "/accounts/:id/password", ["manager"], async (req, res) => {
     const id = z.coerce.number().int().positive().parse(req.params.id);
     const input = z.object({ currentPassword: z.string().min(1), password: z.string().min(20).max(128) }).strict().parse(req.body);
