@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { registerMessagingRoutes } from "./messaging.js";
 import { createMessagingSocketHub } from "./messaging-socket.js";
 import { createMessagingPush } from "./messaging-push.js";
+import { registerCatalogRoutes, seedCatalog } from "./catalog.js";
 
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -76,10 +77,11 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
+      if (version === 16) await seedCatalog(db);
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
   });
@@ -103,6 +105,30 @@ async function mockDetails(db, id) {
 async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_order_status_events(order_id,status,actor_account_id) VALUES($1,$2,$3)", [id, status, actor]);
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
+}
+async function priceCatalogItems(db, items) {
+  const priced = [];
+  for (const line of items) {
+    const product = await one(db, "SELECT p.id,p.name,p.price_ore FROM operational_products p JOIN product_categories c ON c.id=p.category_id WHERE p.id=$1 AND p.available=true AND p.visible=true AND c.active=true", [line.productId]);
+    if (!product) throw deny(400, "Product is unavailable");
+    if (new Set(line.optionIds).size !== line.optionIds.length) throw deny(400, "Duplicate option");
+    const options = [];
+    for (const optionId of line.optionIds) {
+      const option = await one(db, "SELECT id,name,price_ore,group_id FROM operational_product_options WHERE id=$1 AND product_id=$2 AND available=true", [optionId, product.id]);
+      if (!option) throw deny(400, "Option is unavailable for this product");
+      options.push(option);
+    }
+    const groups = (await db.query("SELECT id,kind,required FROM operational_option_groups WHERE product_id=$1", [product.id])).rows;
+    for (const group of groups) {
+      const selected = options.filter(option => option.group_id === group.id);
+      if (group.required && !selected.length) throw deny(400, "Required option is missing");
+      if (group.kind === "single" && selected.length > 1) throw deny(400, "Only one option may be selected");
+    }
+    priced.push({ product, options, quantity: line.quantity });
+  }
+  const total = priced.reduce((sum, line) => (sum + (line.product.price_ore + line.options.reduce((x, option) => x + option.price_ore, 0)) * line.quantity), 0);
+  if (!Number.isSafeInteger(total) || total > 100_000_000) throw deny(400, "Order total exceeds limit");
+  return { priced, total };
 }
 
 export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false, geoapifyKey = "", reverseGeocode = fetch, messagingHub, messagingPush } = {}) {
@@ -142,6 +168,15 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       }
       await fn(req, res);
     } catch (error) { next(error); }
+  });
+  registerCatalogRoutes({ route, pool, transaction, trustedMutation, deny });
+  route("post", "/menu/quote", null, async (req, res) => {
+    if (!trustedMutation(req)) throw deny(403, "Forbidden");
+    const input = z.object({ items: z.array(item).min(1).max(50) }).strict().parse(req.body);
+    const { priced, total } = await priceCatalogItems(pool, input.items);
+    res.json({ totalOre: total, currency: "SEK", lines: priced.map(line => ({ productId: line.product.id,
+      name: line.product.name, quantity: line.quantity, unitPriceOre: line.product.price_ore,
+      options: line.options.map(option => ({ id: option.id, name: option.name, priceOre: option.price_ore })) })) });
   });
   app.get("/api/health", async (req, res) => {
     try { await pool.query("SELECT 1"); res.json({ status: "healthy", database: "connected" }); }
@@ -565,10 +600,11 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.json({ success: true });
   });
   route("get", "/catalog", ["customer", "staff", "manager"], async (req, res) => {
-    const products = (await pool.query(`SELECT p.id,p.category_id,p.name,p.price_ore,p.currency,p.available,
+    const products = (await pool.query(`SELECT p.id,p.category_id,p.name,p.price_ore,p.currency,p.available,p.visible,p.description,p.image_url,p.sort_order,
       COALESCE(json_agg(json_build_object('id',x.id,'name',x.name,'price_ore',x.price_ore) ORDER BY x.name) FILTER (WHERE x.id IS NOT NULL),'[]'::json) AS options
-      FROM operational_products p LEFT JOIN operational_product_options x ON x.product_id=p.id AND (x.available OR $1=false)
-      WHERE p.available OR $1=false GROUP BY p.id ORDER BY p.category_id,p.name`, [req.operator.role === "customer"])).rows;
+      FROM operational_products p JOIN product_categories c ON c.id=p.category_id
+      LEFT JOIN operational_product_options x ON x.product_id=p.id AND (x.available OR $1=false)
+      WHERE ((p.available AND p.visible AND c.active) OR $1=false) GROUP BY p.id,c.sort_order ORDER BY c.sort_order,p.sort_order,p.id`, [req.operator.role === "customer"])).rows;
     res.json({ products });
   });
   route("post", "/orders", ["customer", "staff", "manager"], async (req, res) => {
@@ -590,21 +626,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       } else if (input.customerName) {
         customerId = (await one(db, "INSERT INTO customer_profiles(display_name) VALUES($1) RETURNING id", [input.customerName])).id;
       }
-      const priced = [];
-      for (const line of input.items) {
-        const product = await one(db, "SELECT id,name,price_ore FROM operational_products WHERE id=$1 AND available=true", [line.productId]);
-        if (!product) throw deny(400, "Product is unavailable");
-        if (new Set(line.optionIds).size !== line.optionIds.length) throw deny(400, "Duplicate option");
-        const options = [];
-        for (const optionId of line.optionIds) {
-          const option = await one(db, "SELECT id,name,price_ore FROM operational_product_options WHERE id=$1 AND product_id=$2 AND available=true", [optionId, product.id]);
-          if (!option) throw deny(400, "Option is unavailable for this product");
-          options.push(option);
-        }
-        priced.push({ product, options, quantity: line.quantity });
-      }
-      const total = priced.reduce((sum, line) => sum + (line.product.price_ore + line.options.reduce((x, option) => x + option.price_ore, 0)) * line.quantity, 0);
-      if (!Number.isSafeInteger(total) || total > 100_000_000) throw deny(400, "Order total exceeds limit");
+      const { priced, total } = await priceCatalogItems(db, input.items);
       const id = randomUUID();
       await db.query("INSERT INTO operational_orders(id,customer_id,status,fulfilment,total_ore,order_source) VALUES($1,$2,'new',$3,$4,$5)", [id, customerId, input.fulfilment, total, req.operator.role === "customer" ? "restaurant" : "kassasystem"]);
       for (const line of priced) {
@@ -726,7 +748,7 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
 export async function startPostgresServer() {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
   const production = process.env.NODE_ENV === "production";
-  const origins = [...new Set([process.env.WEB_ORIGIN, process.env.CUSTOMER_ORIGIN].filter(Boolean).flatMap(x => x.split(",")).map(x => x.trim()).filter(Boolean))];
+  const origins = [...new Set([process.env.WEB_ORIGIN, process.env.CUSTOMER_ORIGIN, process.env.KIOSK_ORIGIN, process.env.WORKSPACE_ORIGIN].filter(Boolean).flatMap(x => x.split(",")).map(x => x.trim()).filter(Boolean))];
   if (production && (!origins.length || origins.some(x => {
     try { const url = new URL(x); return url.protocol !== "https:" || url.origin !== x; }
     catch { return true; }

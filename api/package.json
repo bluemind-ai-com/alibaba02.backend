@@ -8,7 +8,7 @@
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node shared-number-check.mjs && node --test test/*.test.js"
+    "test": "node shared-number-check.mjs && node catalog-check.mjs && node --test test/*.test.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
