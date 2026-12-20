@@ -11,6 +11,9 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerMessagingRoutes } from "./messaging.js";
+import { createMessagingSocketHub } from "./messaging-socket.js";
+import { createMessagingPush } from "./messaging-push.js";
 
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -73,9 +76,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
     }
@@ -102,7 +105,7 @@ async function event(db, id, status, actor) {
   await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'order_status','order',$2)", [actor, id]);
 }
 
-export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false, geoapifyKey = "", reverseGeocode = fetch } = {}) {
+export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false, geoapifyKey = "", reverseGeocode = fetch, messagingHub, messagingPush } = {}) {
   const app = express();
   const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 120 * 24 * 60 * 60 * 1000 };
   const setRefreshCookie = (res, token) => res.cookie(refreshCookie, token, cookieOptions);
@@ -689,6 +692,14 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   route("post", "/deliveries/:id/pickup", ["driver"], async (req, res) => res.json(await deliveryStep(req, "ready", "picked", "dispatched")));
   route("post", "/deliveries/:id/en-route", ["driver"], async (req, res) => res.json(await deliveryStep(req, "picked", "en_route")));
   route("post", "/deliveries/:id/deliver", ["driver"], async (req, res) => res.json(await deliveryStep(req, "en_route", "delivered", "delivered")));
+  registerMessagingRoutes({ route, pool, transaction, mockAllowed: actor => actor.role === "customer" ? prelaunchMockCheckout : mockPaymentEmails.includes(actor.email.toLowerCase()), trustedMutation, publish: messagingHub?.publish, push: messagingPush });
+  route("post", "/messages/socket-ticket", ["customer", "staff", "manager", "driver"], async (req, res) => {
+    if (!trustedMutation(req)) throw deny(403, "Forbidden");
+    if (!messagingHub) throw deny(503, "Messaging temporarily unavailable");
+    z.object({}).strict().parse(req.body);
+    res.json({ ticket: messagingHub.issueTicket(req.operator, req.tokenHash) });
+  });
+  route("get", "/messages/push-config", ["customer"], async (_req, res) => res.json({ publicKey: messagingPush?.publicKey ?? null }));
   route("get", "/analytics/sales", ["manager"], async (req, res) => {
     const summary = await one(pool, `SELECT count(*)::integer AS orders,COALESCE(sum(o.total_ore),0)::bigint AS sales_ore FROM operational_orders o
       WHERE o.status IN ('completed','delivered') AND EXISTS(SELECT 1 FROM operational_payments p WHERE p.order_id=o.id AND p.status='paid')`);
@@ -724,9 +735,12 @@ export async function startPostgresServer() {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 10, connectionTimeoutMillis: 5000, idleTimeoutMillis: 30_000 });
   await migrate(pool);
   const mockPaymentEmails = (process.env.MOCK_PAYMENT_TEST_EMAILS ?? "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
-  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true", geoapifyKey: process.env.GEOAPIFY_API_KEY ?? "" });
+  const messagingHub = createMessagingSocketHub(pool, origins);
+  const messagingPush = createMessagingPush(pool, { publicKey: process.env.MESSAGE_VAPID_PUBLIC_KEY, privateKey: process.env.MESSAGE_VAPID_PRIVATE_KEY, subject: process.env.MESSAGE_VAPID_SUBJECT });
+  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true", geoapifyKey: process.env.GEOAPIFY_API_KEY ?? "", messagingHub, messagingPush });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
-  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close(() => pool.end().then(() => process.exit(0))));
+  messagingHub.attach(server);
+  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => { messagingHub.close(); server.close(() => pool.end().then(() => process.exit(0))); });
   return { app, pool, server };
 }
 
