@@ -15,6 +15,7 @@ import { registerMessagingRoutes } from "./messaging.js";
 import { createMessagingSocketHub } from "./messaging-socket.js";
 import { createMessagingPush } from "./messaging-push.js";
 import { registerCatalogRoutes, seedCatalog } from "./catalog.js";
+import { registerAnalyticsRoutes } from "./analytics.js";
 
 types.setTypeParser(20, value => Number(value));
 const sha = value => createHash("sha256").update(value).digest("hex");
@@ -77,9 +78,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management", 17: "remove_test_catalog" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management", 17: "remove_test_catalog", 18: "analytics" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       if (version === 16) await seedCatalog(db);
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
@@ -159,17 +160,27 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     try {
       if (roles) {
         const token = req.get("authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
-        if (!token) throw deny(401, "Authentication required");
+        if (!token) {
+          if (path.startsWith("/analytics/")) console.warn("Analytics access denied", { path, reason: "unauthenticated" });
+          throw deny(401, "Authentication required");
+        }
         req.operator = await one(pool, `SELECT a.id,a.email,a.role FROM operational_sessions s JOIN operational_accounts a ON a.id=s.account_id
           WHERE s.token_hash=$1 AND s.expires_at>now() AND a.active=true`, [sha(token)]);
-        if (!req.operator) throw deny(401, "Authentication required");
-        if (!roles.includes(req.operator.role)) throw deny(403, "Forbidden");
+        if (!req.operator) {
+          if (path.startsWith("/analytics/")) console.warn("Analytics access denied", { path, reason: "invalid_session" });
+          throw deny(401, "Authentication required");
+        }
+        if (!roles.includes(req.operator.role)) {
+          if (path.startsWith("/analytics/")) console.warn("Analytics access denied", { path, reason: "role", role: req.operator.role });
+          throw deny(403, "Forbidden");
+        }
         req.tokenHash = sha(token);
       }
       await fn(req, res);
     } catch (error) { next(error); }
   });
   registerCatalogRoutes({ route, pool, transaction, trustedMutation, deny });
+  registerAnalyticsRoutes({ route, pool });
   route("post", "/menu/quote", null, async (req, res) => {
     if (!trustedMutation(req)) throw deny(403, "Forbidden");
     const input = z.object({ items: z.array(item).min(1).max(50) }).strict().parse(req.body);
@@ -658,11 +669,11 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
       }
       if (order.status !== expected) throw deny(409, "Invalid order transition");
       if (target === "completed" && order.fulfilment === "delivery") throw deny(409, "Delivery must be completed by its driver");
-      if (target === "cancelled" && await one(db, "SELECT 1 FROM operational_payments WHERE order_id=$1 AND status IN ('authorized','paid')", [id])) throw deny(409, "Paid orders require a refund workflow");
       await db.query(`UPDATE operational_orders SET status=$2,updated_at=now(),accepted_at=COALESCE($3,accepted_at),
         preparation_minutes=COALESCE($4,preparation_minutes),preparation_ends_at=COALESCE($5,preparation_ends_at),
         prepared_at=COALESCE($6,prepared_at) WHERE id=$1`, [id, target, extra.acceptedAt ?? null, extra.minutes ?? null, extra.endsAt ?? null, extra.preparedAt ?? null]);
       if (target === "ready" && order.fulfilment === "delivery") await db.query("UPDATE operational_deliveries SET ready_at=now() WHERE order_id=$1", [id]);
+      if (target === "cancelled") await db.query("UPDATE operational_orders SET cancelled_at=now(),cancelled_by=$2,cancellation_reason=$3 WHERE id=$1", [id, req.operator.id, extra.reason ?? null]);
       await event(db, id, target, req.operator.id);
       return details(db, id);
     });
@@ -675,11 +686,12 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
   route("post", "/orders/:id/ready", ["staff", "manager"], async (req, res) => res.json(await change(req, "preparing", "ready", { preparedAt: new Date() })));
   route("post", "/orders/:id/complete", ["staff", "manager"], async (req, res) => res.json(await change(req, "ready", "completed")));
   route("post", "/orders/:id/cancel", ["customer", "staff", "manager"], async (req, res) => {
+    const { reason } = z.object({ reason: z.string().trim().min(1).max(500).optional() }).strict().parse(req.body ?? {});
     const order = required(await one(pool, "SELECT status,customer_id FROM operational_orders WHERE id=$1", [uuid.parse(req.params.id)]));
     if (req.operator.role === "customer" && !(await one(pool, "SELECT 1 FROM customer_profiles WHERE id=$1 AND account_id=$2", [order.customer_id, req.operator.id]))) throw deny(403, "Forbidden");
     if (req.operator.role === "customer" && order.status !== "new") throw deny(409, "Customer cancellation is only available before acceptance");
     if (!["new", "preparing", "ready"].includes(order.status)) throw deny(409, "Invalid order transition");
-    res.json(await change(req, order.status, "cancelled"));
+    res.json(await change(req, order.status, "cancelled", { reason }));
   });
   route("post", "/orders/:id/assign-driver", ["staff", "manager"], async (req, res) => {
     const { driverAccountId } = z.object({ driverAccountId: z.number().int().positive() }).strict().parse(req.body);
@@ -722,16 +734,6 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     res.json({ ticket: messagingHub.issueTicket(req.operator, req.tokenHash) });
   });
   route("get", "/messages/push-config", ["customer"], async (_req, res) => res.json({ publicKey: messagingPush?.publicKey ?? null }));
-  route("get", "/analytics/sales", ["manager"], async (req, res) => {
-    const summary = await one(pool, `SELECT count(*)::integer AS orders,COALESCE(sum(o.total_ore),0)::bigint AS sales_ore FROM operational_orders o
-      WHERE o.status IN ('completed','delivered') AND EXISTS(SELECT 1 FROM operational_payments p WHERE p.order_id=o.id AND p.status='paid')`);
-    const products = (await pool.query(`SELECT i.product_id,i.product_name,sum(i.quantity)::integer AS quantity,
-      sum((i.unit_price_ore+COALESCE((SELECT sum(x.unit_price_ore) FROM operational_order_item_options x WHERE x.item_id=i.id),0))*i.quantity)::bigint AS sales_ore
-      FROM operational_order_items i JOIN operational_orders o ON o.id=i.order_id WHERE o.status IN ('completed','delivered')
-      AND EXISTS(SELECT 1 FROM operational_payments p WHERE p.order_id=o.id AND p.status='paid')
-      GROUP BY i.product_id,i.product_name ORDER BY quantity DESC`)).rows;
-    res.json({ ...summary, products, currency: "SEK", scope: "paid_finalized_orders" });
-  });
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);
     if (error instanceof SyntaxError && "body" in error) return res.status(400).json({ error: "Invalid JSON" });
