@@ -10,7 +10,7 @@ test("catalog is live, manager-only writes are audited, and required sizes are p
   const db = new PGlite();
   let server;
   try {
-    const names = { 1:"operations",2:"google_identity",4:"customer_support",5:"customer_feedback",6:"customer_avatar",7:"customer_refresh",8:"customer_cart",9:"mock_payments",10:"mock_order_lifecycle",11:"mock_delivery",12:"mock_payment_status",13:"customer_delivery_address",14:"shared_order_numbers",15:"messaging",16:"catalog_management" };
+    const names = { 1:"operations",2:"google_identity",4:"customer_support",5:"customer_feedback",6:"customer_avatar",7:"customer_refresh",8:"customer_cart",9:"mock_payments",10:"mock_order_lifecycle",11:"mock_delivery",12:"mock_payment_status",13:"customer_delivery_address",14:"shared_order_numbers",15:"messaging",16:"catalog_management",17:"remove_test_catalog" };
     for (const [version, name] of Object.entries(names)) await db.exec(await readFile(new URL(`../postgres/${version.padStart(3,"0")}_${name}.sql`, import.meta.url), "utf8"));
     await seedCatalog(db);
     const tokens = { manager: "a".repeat(64), customer: "b".repeat(64) };
@@ -30,7 +30,7 @@ test("catalog is live, manager-only writes are audited, and required sizes are p
     };
     const publicMenu = await request("/menu/catalog");
     assert.equal(publicMenu.status, 200);
-    assert.equal(publicMenu.data.products.length, 99);
+    assert.equal(publicMenu.data.products.length, 70);
     assert.equal((await request("/admin/catalog", "customer")).status, 403);
     assert.equal((await request("/admin/catalog/products/chicken-shawarma-arabic", "customer", "PUT", { priceOre: 1 })).status, 403);
     assert.equal((await request("/admin/catalog/products/chicken-shawarma-arabic", "manager", "PUT", { priceOre: 12600 }, "https://evil.test")).status, 403);

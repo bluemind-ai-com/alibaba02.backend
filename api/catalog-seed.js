@@ -1,11 +1,10 @@
-// Approved base menu, followed by legacy sections whose prices were not changed.
+// Approved base menu only.
 export const seedCategories = [
   ["chicken-shawarma", "Kycklingshawarma"], ["meat-shawarma", "Köttshawarma – Nötkött"],
   ["kebab", "Kebab"], ["falafel", "Falafel"], ["pizza", "Pizza"],
   ["grill", "Grillrätter"], ["manaqish", "Manakish"], ["crispy-broasted", "Friterad kyckling – Crispy & Broasted"],
   ["grilled-chicken", "Grillad kyckling"], ["mandi", "Mandi"],
-  ["offers", "Erbjudanden"], ["sfiha", "Sfiha"], ["salads", "Meze & Sallader"],
-  ["drinks", "Drycker"], ["sauces", "Såser"],
+  ["offers", "Erbjudanden"],
 ];
 
 // category, stable ID suffix, display name, SEK, description
@@ -81,28 +80,6 @@ export const seedProducts = [
 
 export const productId = (category, suffix) => `${category}-${suffix}`;
 
-// Existing sections outside the approved base-price list retain their current display prices.
-export const retainedProducts = [
-  ["sfiha","meat-vegetables","Sfiha med kött och grönsaker",55],
-  ["sfiha","meat-tahini","Sfiha med kött och tahini",59],
-  ["sfiha","lahm-bi-ajin","Lahm bi ajin",55],
-  ["sfiha","sambousek-cheese","Sambousek med ost",35],
-  ["sfiha","sambousek-meat","Sambousek med kött",39],
-  ["sfiha","asawer","Asawer",45],
-  ["salads","tabbouleh","Tabbouleh",75], ["salads","fattoush","Fattoush",75],
-  ["salads","baba-ganoush","Baba ganoush",75], ["salads","hummus","Hummus",65],
-  ["salads","fries","Pommes frites",49], ["salads","fried-kibbeh","Friterad kibbeh",35],
-  ["salads","grilled-kibbeh","Grillad kibbeh",45], ["salads","tripoli-kibbeh","Tripolisk kibbeh",45],
-  ["drinks","coca-cola","Coca-Cola",25], ["drinks","coca-cola-zero","Coca-Cola Zero",25],
-  ["drinks","pepsi","Pepsi",25], ["drinks","pepsi-max","Pepsi Max",25],
-  ["drinks","fanta-orange","Fanta Orange",25], ["drinks","fanta-exotic","Fanta Exotic",25],
-  ["drinks","sprite","Sprite",25], ["drinks","7up","7UP",25],
-  ["drinks","powerking","Powerking",30], ["drinks","vimto","Vimto",30],
-  ["drinks","water","Vatten",20],
-  ["sauces","garlic","Vitlökssås",15], ["sauces","hot","Stark sås",15],
-  ["sauces","curry","Currysås",15], ["sauces","bearnaise","Bearnaisesås",15],
-];
-
 export function seedOptionsFor(category, suffix, baseSek) {
   const groups = [];
   if (suffix === "arabic" && ["chicken-shawarma", "meat-shawarma"].includes(category)) {
@@ -112,17 +89,6 @@ export function seedOptionsFor(category, suffix, baseSek) {
   if (category === "grill" || category === "grilled-chicken") {
     groups.push({ id: "side", name: "Tillbehör", kind: "single", required: true,
       options: [["fries", "Pommes frites", 0], ["rice", "Ris", 0]] });
-  }
-  if (["chicken-shawarma", "meat-shawarma", "falafel", "kebab", "grill", "crispy-broasted", "offers"].includes(category)) {
-    groups.push({ id: "extras", name: "Extra tillval", kind: "multiple", required: false,
-      options: [["garlic", "Extra vitlökssås", 15], ["hot", "Extra stark sås", 15], ["fries", "Extra pommes", 15]] });
-  } else if (["pizza", "manaqish"].includes(category)) {
-    groups.push({ id: "extras", name: "Extra tillval", kind: "multiple", required: false,
-      options: [["cheese", "Extra ost", 15]] });
-  }
-  if (["chicken-shawarma", "meat-shawarma", "falafel", "kebab", "grill", "crispy-broasted", "offers", "pizza", "manaqish", "sfiha"].includes(category)) {
-    groups.push({ id: "drink", name: "Välj dryck", kind: "single", required: false,
-      options: ["Coca-Cola", "Coca-Cola Zero", "Pepsi", "Fanta Orange", "Fanta Exotic", "Sprite", "Vatten"].map((name, index) => [`drink-${index}`, name, 15]) });
   }
   return groups;
 }

@@ -1,12 +1,12 @@
 # Central catalog
 
-Migration `016_catalog_management.sql` extends the existing PostgreSQL catalog. On a database with no operational products, the migration seeds 70 approved base products plus 29 existing non-offer products whose prices were not covered by the approved list. It keeps an empty `Erbjudanden` category and creates no active offers. It does not update existing order snapshots.
+Migration `016_catalog_management.sql` extends the existing PostgreSQL catalog. On a database with no operational products, it now seeds only the 70 approved base products. Migration `017_remove_test_catalog.sql` removes 29 previously seeded test products and unapproved optional extras/drinks. It keeps an empty `Erbjudanden` category and creates no active offers. Existing order snapshot names and prices remain unchanged; references to deleted catalog rows become null.
 
 ## Reconciliation before production
 
 The production operational catalog returned zero products before this change. Restaurant and kiosk instead carried local menu data. Their previous 84-item preview catalog differs substantially from the approved list: notably chicken and beef shawarma, kebab, falafel, pizza names/prices/order, grill dishes, manakish, fried chicken, grilled chicken, and mandi. Stable IDs are created from category and item key; no prior operational product IDs need replacement. Existing order IDs and numbers are untouched. The previous five preview-only offer cards are not seeded as active offers because no offer is approved.
 
-`catalog-seed.js` is the authoritative seed for the 70 prices supplied by the owner. It expresses each chicken/beef Arabisk shawarma as one product with required Vanlig/XL size options. Mandi additions have no approved prices and are not sold as selectable extras. Existing generic extras and drinks retain their previous prices where applicable. A manager can subsequently edit products without modifying this seed or redeploying, because seeding only occurs when the operational product table is empty.
+`catalog-seed.js` is the authoritative seed for the 70 prices supplied by the owner. It expresses each chicken/beef Arabisk shawarma as one product with required Vanlig/XL size options. Grill dishes and grilled chicken retain the stated included side choice. Mandi additions have no approved prices and are not sold as selectable extras. No generic priced extras or drinks are seeded. A manager can subsequently edit products without modifying this seed or redeploying, because seeding only occurs when the operational product table is empty.
 
 ## API
 

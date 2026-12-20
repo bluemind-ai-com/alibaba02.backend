@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { seedCategories, seedProducts, retainedProducts, productId, seedOptionsFor } from "./catalog-seed.js";
+import { seedCategories, seedProducts, productId, seedOptionsFor } from "./catalog-seed.js";
 
 const id = z.string().regex(/^[a-z0-9][a-z0-9-]{1,79}$/);
 const text = z.string().trim().min(1).max(160);
@@ -23,7 +23,7 @@ export async function seedCatalog(db) {
     await db.query("INSERT INTO product_categories(id,name,sort_order) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", [categoryId, name, index]);
   }
   const positions = new Map();
-  for (const [category, suffix, name, sek, description = ""] of [...seedProducts, ...retainedProducts]) {
+  for (const [category, suffix, name, sek, description = ""] of seedProducts) {
     const position = (positions.get(category) ?? 0) + 1;
     positions.set(category, position);
     const idValue = productId(category, suffix);
