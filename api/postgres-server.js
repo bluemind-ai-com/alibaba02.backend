@@ -87,9 +87,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management", 17: "remove_test_catalog", 18: "analytics", 19: "accounting_reports", 21: "receipts", 22: "kiosk_test_orders", 23: "customer_reviews" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management", 17: "remove_test_catalog", 18: "analytics", 19: "accounting_reports", 21: "receipts", 22: "kiosk_test_orders", 23: "customer_reviews", 24: "login_throttle" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       if (version === 16) await seedCatalog(db);
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
@@ -296,12 +296,18 @@ export function createPostgresApp(pool, { origins = [], kioskOrigin = "", produc
       throw deny(401, loginFailure);
     }
     const input = parsed.data;
+    const accountKey = sha(input.email);
+    const accountThrottle = await one(pool, "SELECT failures FROM operational_login_throttle WHERE account_key=$1 AND expires_at>now()", [accountKey]);
+    if (accountThrottle?.failures >= 20) throw deny(429, loginFailure);
     const attemptKey = sha(`${req.ip}:${input.email}`);
     const prior = failedLogins.get(attemptKey);
     const failures = prior && prior.until > Date.now() ? prior.count : 0;
     const account = await one(pool, "SELECT id,email,password_hash,role FROM operational_accounts WHERE email=$1 AND active=true", [input.email]);
     const valid = await bcrypt.compare(input.password, account?.password_hash ?? dummyHash);
     if (!account || !valid) {
+      await pool.query(`INSERT INTO operational_login_throttle(account_key,failures,expires_at) VALUES($1,1,now()+interval '15 minutes')
+        ON CONFLICT(account_key) DO UPDATE SET failures=CASE WHEN operational_login_throttle.expires_at>now() THEN operational_login_throttle.failures+1 ELSE 1 END,
+        expires_at=now()+interval '15 minutes'`, [accountKey]);
       failedLogins.set(attemptKey, { count: failures + 1, until: Date.now() + 900_000 });
       if (failedLogins.size > 5000) for (const [key, value] of failedLogins) if (value.until < Date.now()) failedLogins.delete(key);
       await pool.query("INSERT INTO operational_audit(action) VALUES('login_failed')");
@@ -312,6 +318,8 @@ export function createPostgresApp(pool, { origins = [], kioskOrigin = "", produc
     const token = randomBytes(32).toString("hex");
     const refresh = account.role === "customer" ? randomBytes(32).toString("hex") : null;
     await transaction(pool, async db => {
+      await db.query("DELETE FROM operational_login_throttle WHERE expires_at<=now()");
+      await db.query("DELETE FROM operational_login_throttle WHERE account_key=$1", [accountKey]);
       await db.query("DELETE FROM operational_sessions WHERE COALESCE(refresh_expires_at,expires_at)<=now()");
       await db.query("INSERT INTO operational_sessions(token_hash,account_id,expires_at,refresh_hash,refresh_expires_at) VALUES($1,$2,now()+($3::integer * interval '1 second'),$4,CASE WHEN $4::text IS NULL THEN NULL ELSE now()+interval '120 days' END)", [sha(token), account.id, refresh ? customerAccessSeconds : 28800, refresh ? sha(refresh) : null]);
       await db.query("INSERT INTO operational_audit(actor_account_id,action) VALUES($1,'login')", [account.id]);

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { Pool } from "pg";
 import { createPostgresApp, migrate } from "../postgres-server.js";
 
@@ -36,6 +37,11 @@ test("PostgreSQL order lifecycle, persistence and authorization", { skip: !conne
     assert.equal((await request("/api/v1/my/profile", { token: registered.data.token })).data.profile.display_name, "Self");
     assert.equal((await request("/api/v1/orders", { token: registered.data.token })).status, 403);
     assert.equal((await request("/api/v1/auth/login", { method: "POST", body: { email: "self@test.invalid", password: "WrongPassword123" } })).data.error, "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.");
+    const accountKey = createHash("sha256").update("self@test.invalid").digest("hex");
+    await pool.query("INSERT INTO operational_login_throttle(account_key,failures,expires_at) VALUES($1,20,now()+interval '15 minutes') ON CONFLICT(account_key) DO UPDATE SET failures=20,expires_at=now()+interval '15 minutes'", [accountKey]);
+    assert.equal((await request("/api/v1/auth/login", { method: "POST", body: { email: "self@test.invalid", password } })).status, 429);
+    await pool.query("UPDATE operational_login_throttle SET expires_at=now()-interval '1 second' WHERE account_key=$1", [accountKey]);
+    assert.equal((await request("/api/v1/auth/login", { method: "POST", body: { email: "self@test.invalid", password } })).status, 200);
     const malformedLogin = await request("/api/v1/auth/login", { method: "POST", body: { email: "bad", password: "" } });
     assert.equal(malformedLogin.status, 401);
     assert.equal(malformedLogin.data.error, "Inloggningen misslyckades. F\u00f6rs\u00f6k igen.");
