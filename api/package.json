@@ -26,5 +26,9 @@
     "web-push": "^4.0.0",
     "ws": "^8.23.0",
     "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "jsqr": "^1.4.0",
+    "pdfjs-dist": "^5.4.449"
   }
 }

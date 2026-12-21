@@ -193,7 +193,7 @@ export function createPostgresApp(pool, { origins = [], kioskOrigin = "", produc
   registerCatalogRoutes({ route, pool, transaction, trustedMutation, deny });
   registerAnalyticsRoutes({ route, pool });
   registerAccountingRoutes({ route, pool, trustedMutation, deny });
-  registerReceiptRoutes({ route, pool, trustedMutation, deny });
+  registerReceiptRoutes({ route, pool, trustedMutation, deny, mockAllowed });
   registerReviewRoutes({ route, pool, transaction, trustedMutation, deny, reviewSalt: bootstrapToken });
   route("post", "/menu/quote", null, async (req, res) => {
     if (!trustedMutation(req)) throw deny(403, "Forbidden");
