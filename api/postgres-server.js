@@ -52,6 +52,12 @@ const mockPaymentInput = z.object({
 }).strict().superRefine((value, ctx) => {
   if ((value.fulfilment === "delivery") !== Boolean(value.delivery)) ctx.addIssue({ code: "custom", path: ["delivery"], message: "Delivery details do not match fulfilment" });
 });
+const kioskTestOrderInput = z.object({
+  requestId: z.uuid(),
+  method: z.enum(["cash", "card", "swish"]),
+  fulfilment: z.enum(["dine_in", "pickup"]),
+  items: z.array(item).min(1).max(50),
+}).strict();
 const savedDeliveryAddress = z.object({
   street: z.string().trim().min(3).max(160).regex(/\d/),
   postalCode: z.string().trim().regex(/^\d{3}\s?\d{2}$/),
@@ -80,9 +86,9 @@ export async function migrate(pool) {
   await transaction(pool, async db => {
     await db.query("SELECT pg_advisory_xact_lock(208946117)");
     await db.query("CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21]) {
+    for (const version of [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22]) {
       if (await one(db, "SELECT 1 FROM schema_migrations WHERE version=$1", [version])) continue;
-      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management", 17: "remove_test_catalog", 18: "analytics", 19: "accounting_reports", 21: "receipts" }[version];
+      const name = { 1: "operations", 2: "google_identity", 4: "customer_support", 5: "customer_feedback", 6: "customer_avatar", 7: "customer_refresh", 8: "customer_cart", 9: "mock_payments", 10: "mock_order_lifecycle", 11: "mock_delivery", 12: "mock_payment_status", 13: "customer_delivery_address", 14: "shared_order_numbers", 15: "messaging", 16: "catalog_management", 17: "remove_test_catalog", 18: "analytics", 19: "accounting_reports", 21: "receipts", 22: "kiosk_test_orders" }[version];
       await db.query(await readFile(new URL(`./postgres/${String(version).padStart(3, "0")}_${name}.sql`, import.meta.url), "utf8"));
       if (version === 16) await seedCatalog(db);
       await db.query("INSERT INTO schema_migrations(version) VALUES($1)", [version]);
@@ -101,7 +107,9 @@ async function details(db, orderId) {
 }
 async function mockDetails(db, id) {
   return one(db, `SELECT m.id,m.reference,m.order_number,m.order_source,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
-    m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,c.display_name AS customer_name,a.email AS customer_email
+    m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,m.picked_at,m.en_route_at,m.delivered_at,
+    CASE WHEN m.order_source='kassasystem' THEN 'Kassasystem' ELSE c.display_name END AS customer_name,
+    CASE WHEN m.order_source='kassasystem' THEN NULL ELSE a.email END AS customer_email
     FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id
     LEFT JOIN customer_profiles c ON c.account_id=a.id WHERE m.id=$1`, [id]);
 }
@@ -134,7 +142,7 @@ async function priceCatalogItems(db, items) {
   return { priced, total };
 }
 
-export function createPostgresApp(pool, { origins = [], production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false, geoapifyKey = "", reverseGeocode = fetch, messagingHub, messagingPush } = {}) {
+export function createPostgresApp(pool, { origins = [], kioskOrigin = "", production = false, bootstrapToken = "", googleClientId = "", mockPaymentEmails = [], prelaunchMockCheckout = false, geoapifyKey = "", reverseGeocode = fetch, messagingHub, messagingPush } = {}) {
   const app = express();
   const cookieOptions = { httpOnly: true, secure: true, sameSite: "lax", path: "/", maxAge: 120 * 24 * 60 * 60 * 1000 };
   const setRefreshCookie = (res, token) => res.cookie(refreshCookie, token, cookieOptions);
@@ -431,10 +439,40 @@ export function createPostgresApp(pool, { origins = [], production = false, boot
     const order = result.order;
     res.status(result.created ? 201 : 200).json({ order: { ...order, demoOnly: true, paymentStatus: `mock_${order.mock_payment_status}` } });
   });
+  route("post", "/kiosk/test-orders", ["staff", "manager"], async (req, res) => {
+    if (!mockAllowed(req)) throw deny(403, "Test mode is not available for this operator");
+    if (!kioskOrigin || req.get("origin") !== kioskOrigin || !trustedMutation(req)) throw deny(403, "Kiosk origin required");
+    const input = kioskTestOrderInput.parse(req.body);
+    const fingerprint = sha(JSON.stringify(input));
+    const result = await transaction(pool, async db => {
+      await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`kiosk:${req.operator.id}:${input.requestId}`]);
+      const previous = await one(db, "SELECT id,request_fingerprint FROM customer_mock_orders WHERE account_id=$1 AND request_id=$2", [req.operator.id, input.requestId]);
+      if (previous) {
+        if (previous.request_fingerprint !== fingerprint) throw deny(409, "Request ID belongs to another order");
+        return { created: false, order: await mockDetails(db, previous.id) };
+      }
+      const { priced, total } = await priceCatalogItems(db, input.items);
+      if (total < 1 || total > 10_000_000) throw deny(400, "Invalid test total");
+      const lines = priced.map(line => ({ productKey: line.product.id, name: line.product.name, quantity: line.quantity,
+        unitPriceOre: Number(line.product.price_ore) + line.options.reduce((sum, option) => sum + Number(option.price_ore), 0),
+        options: line.options.map(option => option.name), selections: {} }));
+      const id = randomUUID();
+      const reference = `KTEST-${randomBytes(6).toString("hex").toUpperCase()}`;
+      await db.query(`INSERT INTO customer_mock_orders(id,account_id,request_id,request_fingerprint,reference,payment_method,fulfilment,lines,total_ore,order_source)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,'kassasystem')`, [id, req.operator.id, input.requestId, fingerprint, reference,
+        input.method, input.fulfilment, JSON.stringify(lines), total]);
+      await db.query("INSERT INTO customer_mock_order_events(order_id,actor_account_id,status) VALUES($1,$2,'new')", [id, req.operator.id]);
+      await db.query("INSERT INTO operational_audit(actor_account_id,action,entity_type,entity_id) VALUES($1,'kiosk_test_order','mock_order',$2)", [req.operator.id, id]);
+      return { created: true, order: await mockDetails(db, id) };
+    });
+    res.status(result.created ? 201 : 200).json({ order: { ...result.order, demoOnly: true, paymentStatus: "mock_succeeded" } });
+  });
   route("get", "/test/orders", ["staff", "manager"], async (req, res) => {
     if (!mockAllowed(req)) throw deny(403, "Forbidden");
     const orders = (await pool.query(`SELECT m.id,m.reference,m.order_number,m.order_source,m.payment_method,m.mock_payment_status,m.fulfilment,m.lines,m.total_ore,m.delivery,m.status,m.created_at,
-      m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,c.display_name AS customer_name,a.email AS customer_email
+      m.accepted_at,m.preparation_minutes,m.preparation_ends_at,m.ready_at,
+      CASE WHEN m.order_source='kassasystem' THEN 'Kassasystem' ELSE c.display_name END AS customer_name,
+      CASE WHEN m.order_source='kassasystem' THEN NULL ELSE a.email END AS customer_email
       FROM customer_mock_orders m JOIN operational_accounts a ON a.id=m.account_id LEFT JOIN customer_profiles c ON c.account_id=a.id
       ORDER BY m.created_at DESC LIMIT 100`)).rows;
     res.json({ orders: orders.map(order => ({ ...order, demoOnly: true, paymentStatus: `mock_${order.mock_payment_status}` })) });
@@ -765,7 +803,7 @@ export async function startPostgresServer() {
   const mockPaymentEmails = (process.env.MOCK_PAYMENT_TEST_EMAILS ?? "").split(",").map(x => x.trim().toLowerCase()).filter(Boolean);
   const messagingHub = createMessagingSocketHub(pool, origins);
   const messagingPush = createMessagingPush(pool, { publicKey: process.env.MESSAGE_VAPID_PUBLIC_KEY, privateKey: process.env.MESSAGE_VAPID_PRIVATE_KEY, subject: process.env.MESSAGE_VAPID_SUBJECT });
-  const app = createPostgresApp(pool, { origins, production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true", geoapifyKey: process.env.GEOAPIFY_API_KEY ?? "", messagingHub, messagingPush });
+  const app = createPostgresApp(pool, { origins, kioskOrigin: process.env.KIOSK_ORIGIN ?? "", production, bootstrapToken: process.env.BOOTSTRAP_TOKEN, googleClientId: process.env.GOOGLE_CLIENT_ID ?? "", mockPaymentEmails, prelaunchMockCheckout: process.env.PRELAUNCH_MOCK_CHECKOUT_ENABLED === "true", geoapifyKey: process.env.GEOAPIFY_API_KEY ?? "", messagingHub, messagingPush });
   const server = app.listen(Number(process.env.PORT || 4010), "0.0.0.0", () => console.log("Alibaba operations API listening"));
   messagingHub.attach(server);
   for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => { messagingHub.close(); server.close(() => pool.end().then(() => process.exit(0))); });
