@@ -31,7 +31,7 @@ export function parseAnalyticsRange(query, now = new Date()) {
   return { ...parsed, from, to };
 }
 
-async function report(pool, query) {
+export async function report(pool, query) {
   const f = parseAnalyticsRange(query);
   const params = [f.from, f.to, f.source ?? null, f.fulfilment ?? null, f.status ?? null, f.category ?? null, f.product ?? null, f.method ?? null];
   const selected = `SELECT o.*, ${sourceSql} AS channel FROM operational_orders o WHERE o.restaurant_id='alibaba' AND ${inPeriod('o.created_at')}

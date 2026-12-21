@@ -5,3 +5,5 @@ api/.env*
 .local-secrets/
 Alibaba-auth-credentials*.json
 api/coverage/
+api/.accounting-samples/
+.accounting-samples/
