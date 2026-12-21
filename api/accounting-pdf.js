@@ -6,7 +6,7 @@ const safe = value => String(value ?? "-").replace(/[\r\n\t]+/g, " ").slice(0, 1
 const label = { daily: "Daglig försäljningsrapport", monthly: "Månatlig försäljningsrapport", custom: "Försäljningsrapport" };
 
 export async function makeAccountingPdf({ type, key, version, period, data, generatedAt = new Date(), testMode = false }) {
-  const doc = new PDFDocument({ size: "A4", margin: 42, bufferPages: true, info: { Title: `${label[type]} ${key}`, Author: "Ali Baba Restaurang" } });
+  const doc = new PDFDocument({ size: "A4", margin: 42, bufferPages: true, info: { Title: `${label[type]} ${key}`, Author: "Ali Baba Restaurang", CreationDate: generatedAt } });
   const chunks = [];
   doc.on("data", chunk => chunks.push(chunk));
   const complete = new Promise((resolve, reject) => { doc.on("end", () => resolve(Buffer.concat(chunks))); doc.on("error", reject); });

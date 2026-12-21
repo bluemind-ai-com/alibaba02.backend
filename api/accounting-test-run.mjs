@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { PGlite } from "@electric-sql/pglite";
-import { buildAccountingReport, enqueueReport, sendReportEmail, TEST_RECIPIENT } from "./accounting.js";
+import { buildAccountingReport, enqueueReport, TEST_RECIPIENT } from "./accounting.js";
 import { seedCatalog } from "./catalog.js";
 
+if (process.argv.includes("--send-test-email")) {
+  await import("./accounting-send-test.mjs");
+} else {
+const { PGlite } = await import("@electric-sql/pglite");
 const testStartedAt = new Date();
 const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Stockholm", year: "numeric", month: "2-digit", day: "2-digit" }).format(testStartedAt);
 const db = new PGlite();
@@ -61,6 +64,7 @@ try {
   assert.equal(data.paymentPending.reduce((n, x) => n + x.pending, 0), 2);
   assert.equal(data.cancellations.length, 1);
   assert.equal(data.products.length, 70);
+  if (process.argv.includes("--prepare-fixture")) await writeFile(new URL("./accounting-test-fixture.json", import.meta.url), JSON.stringify(data));
   const pageCount = (pdf.toString("latin1").match(/\/Type \/Page\b/g) ?? []).length;
   assert.ok(pageCount >= 2);
   await db.query("UPDATE accounting_reports SET status='ready',pdf_data=$2,generated_at=now(),storage_path=$3,email_status='disabled' WHERE id=$1", [row.id, pdf, `isolated://${row.id}`]);
@@ -68,18 +72,7 @@ try {
   const filename = `TEST_Alibaba_Daily_Sales_Report_${date}.pdf`;
   await writeFile(new URL(filename, out), pdf);
   const metadata = { reportId: row.id, filename, bytes: pdf.length, pages: pageCount, recipients: [TEST_RECIPIENT, "Blodan17@gmail.com"], capturedOre: data.sales.capturedOre, refundedOre: data.sales.refundedOre, netOre: data.sales.netOre, orderCount: data.orders.total, productCount: data.products.length, mailStatus: "not_sent", messages: [] };
-  if (process.argv.includes("--send-test-email")) {
-    for (const testRecipient of metadata.recipients) {
-      try {
-        const result = await sendReportEmail({ ...row, pdf_data: pdf }, { testMode: true, testStartedAt, testRecipient });
-        metadata.messages.push({ recipient: testRecipient, status: "accepted", providerId: result.id });
-      } catch (error) {
-        metadata.messages.push({ recipient: testRecipient, status: "failed", error: error.message });
-        process.exitCode = 1;
-      }
-    }
-    metadata.mailStatus = metadata.messages.every(message => message.status === "accepted") ? "accepted" : "partial_or_failed";
-  }
   await writeFile(new URL("test-report-result.json", out), JSON.stringify(metadata, null, 2));
   process.stdout.write(`${JSON.stringify(metadata)}\n`);
 } finally { await db.close(); }
+}
